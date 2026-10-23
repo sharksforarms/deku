@@ -562,7 +562,8 @@ impl<W: Write + Seek> Writer<W> {
                 self.leftover.1 = Order::Msb0;
                 return Ok(());
             }
-            let padded = bitarr!(u8, Msb0; 0; 8);
+            let padded = [0u8; 1];
+            let padded = BitSlice::<u8, Msb0>::from_slice(&padded);
             debug_assert!(self.leftover.0.len() < 8);
             let len = (8 - self.leftover.0.len()) % 8;
             let padded = padded.subslice(0, len);

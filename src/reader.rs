@@ -88,7 +88,8 @@ impl<R: Read + Seek> Seek for Reader<R> {
                 // This will implicitly move the Cursor forward one byte again. So, same as before.
                 self.inner.read_exact(&mut read_byte)?;
 
-                *bits = (&read_byte.view_bits()[8 - len_leftover..]).into();
+                let read_bits = BitSlice::<u8, Msb0>::from_slice(&read_byte);
+                *bits = crate::BoundedBitVec::from(&read_bits.subslice(8 - len_leftover, 8));
                 self.bits_read += 8 - len_leftover;
             };
 
@@ -315,7 +316,9 @@ impl<R: Read + Seek> Reader<R> {
             log::trace!("skip_bits: {amt}");
 
             if let Some(Leftover::Byte(byte)) = self.leftover {
-                self.leftover = Some(Leftover::Bits(BitArray::from([byte]).into()));
+                let bytes = [byte];
+                let bits = BitSlice::<u8, Msb0>::from_slice(&bytes);
+                self.leftover = Some(Leftover::Bits(crate::BoundedBitVec::from(&bits)));
             }
 
             if let Some(Leftover::Bits(bits)) = &self.leftover {
@@ -325,8 +328,8 @@ impl<R: Read + Seek> Reader<R> {
                 if needed < 8 {
                     self.skip_few_bits(needed, _order)?;
                 } else {
-                    let mut buf = bitarr!(u8, Msb0; 0; 8);
-                    self.read_bits_into(&mut buf[..needed], _order)?;
+                    let mut buf = [0u8; 1];
+                    self.read_bits_into_bytes(&mut buf, needed, _order)?;
                 }
             }
 
@@ -372,8 +375,8 @@ impl<R: Read + Seek> Reader<R> {
             self.read_bits_uint_msb0(amt)?;
             return Ok(());
         }
-        let mut buf = bitarr!(u8, Msb0; 0; 8);
-        self.read_bits_into(&mut buf[..amt], order)
+        let mut buf = [0u8; 1];
+        self.read_bits_into_bytes(&mut buf, amt, order)
     }
 
     /// Attempt to read bits from `Reader`. If enough bits are already "Read",
@@ -1657,6 +1660,20 @@ mod tests {
 
     #[cfg(all(feature = "alloc", feature = "bits"))]
     #[test]
+    fn test_lsb0_direct_read_carries_across_multiple_bytes() {
+        let mut reader = Reader::new(Cursor::new([0x12, 0x34, 0x56]));
+
+        let bits = reader.read_bits(20, Order::Lsb0).unwrap().unwrap();
+        assert_eq!(bits.into_vec(), vec![0x63, 0x41, 0x20]);
+        assert_eq!(reader.bits_read, 20);
+
+        let leftover = reader.read_bits(4, Order::Lsb0).unwrap().unwrap();
+        assert_eq!(leftover.into_vec(), vec![0x50]);
+        assert_eq!(reader.bits_read, 24);
+    }
+
+    #[cfg(all(feature = "alloc", feature = "bits"))]
+    #[test]
     // Issue #678
     fn test_regression_stream_position() {
         use alloc::vec;
@@ -1833,6 +1850,8 @@ mod tests {
         reader.seek(SeekFrom::Current(-10)).unwrap();
         __helper_read_bytes_and_assert(&mut reader, &input_x4[25..35], 35, 2);
         __helper_assert_leftover(&reader, Some(6));
+    }
+
     #[cfg(feature = "bits")]
     #[test]
     #[should_panic(expected = "1..=64")]

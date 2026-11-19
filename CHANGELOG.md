@@ -31,6 +31,9 @@
   field's own read or write. A read run ends at such a field, so that its
   assertion fails before a later field runs short. An assertion that reads
   `deku::bit_offset` or `deku::byte_offset` still keeps its field out
+- A bit run of whole bytes on a writer at a byte boundary is written with one
+  call, and `to_slice` writes through `writer::SliceWriter`, whose fixed-size
+  writes copy with a load and a store
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

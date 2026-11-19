@@ -23,7 +23,9 @@
   the instructions
 - A run of adjacent little-endian `Lsb0` bit fields of whole bytes is read
   as one little-endian integer where no bits are left over. A 32-bit word of
-  seven fields reads about 3000 times faster than through its fields
+  seven fields reads about 3000 times faster than through its fields, and is
+  written as one integer where no bits wait to be written
+- `Writer::is_aligned`, whether the next write starts on a byte boundary
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

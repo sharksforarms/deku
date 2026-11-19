@@ -18,6 +18,9 @@
   compile time
 - A bit run of whole bytes on a cursor at a byte boundary is read with one
   fixed-size read in place of one read per byte
+- `Writer::finalize` with no bits pending writes nothing, where it wrote an
+  empty `BitSlice`: `to_bytes` of a struct of a few fields takes about half
+  the instructions
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

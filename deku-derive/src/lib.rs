@@ -929,8 +929,8 @@ impl FieldData {
     }
 
     /// Reject attributes that require individual field handling, such as
-    /// assertions and conditional reads. `run_field` checks widths, padding
-    /// and byte and bit order separately.
+    /// conditional reads and assertions on an offset. `run_field` checks widths,
+    /// padding and byte and bit order separately.
     #[cfg(feature = "bits")]
     pub fn any_field_set_incompatible_with_bit_run(&self) -> bool {
         Self {
@@ -941,12 +941,45 @@ impl FieldData {
             bit_field: false,
             pad_bits_before: None,
             pad_bits_after: None,
+            assert: None,
+            assert_eq: None,
             ..self.clone()
         }
         .any_field_set()
+            || self.assertion_reads_an_offset()
     }
 
-    /// Byte arrays and byte runs share this initial attribute check.
+    /// True if the field carries an attribute a byte run cannot reproduce.
+    ///
+    /// Excuses what a byte array excuses, and the assertions, which the run
+    /// checks once it has read each field.
+    pub fn any_field_set_incompatible_with_byte_run(&self) -> bool {
+        Self {
+            endian: None,
+            #[cfg(feature = "bits")]
+            bit_order: None,
+            update: None,
+            assert: None,
+            assert_eq: None,
+            ..self.clone()
+        }
+        .any_field_set()
+            || self.assertion_reads_an_offset()
+    }
+
+    /// True if an assertion reads `__deku_bit_offset` or `__deku_byte_offset`,
+    /// which a run, read in one call, has none of for each field.
+    fn assertion_reads_an_offset(&self) -> bool {
+        [&self.assert, &self.assert_eq]
+            .into_iter()
+            .flatten()
+            .any(|tokens| {
+                let text = tokens.to_string();
+                text.contains("__deku_bit_offset") || text.contains("__deku_byte_offset")
+            })
+    }
+
+    /// True if the field carries an attribute a byte array cannot reproduce.
     /// The caller checks `endian` and `bit_order` as needed. `update` only
     /// affects the generated update method.
     pub fn any_field_set_incompatible_with_byte_array(&self) -> bool {

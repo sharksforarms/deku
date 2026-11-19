@@ -475,9 +475,9 @@ fn emit_field_writes(
     let mut is_id_pat = is_id_pat;
 
     #[cfg(feature = "bits")]
-    let runs = super::plan_bit_runs(input, fields, is_id_pat);
+    let runs = super::plan_bit_runs(input, fields, is_id_pat, super::RunUse::Write);
     #[cfg(feature = "bits")]
-    let lsb_runs = super::plan_lsb_runs(input, fields, is_id_pat);
+    let lsb_runs = super::plan_lsb_runs(input, fields, is_id_pat, super::RunUse::Write);
 
     let mut writes = Vec::with_capacity(fields.len());
     let mut i = 0;
@@ -529,6 +529,39 @@ fn emit_field_writes(
     Ok(writes)
 }
 
+/// The `assert` and the `assert_eq` of the field `f` at `i`, as its write
+/// checks them before it writes.
+fn write_assertions(
+    f: &FieldData,
+    i: usize,
+    object_prefix: &Option<TokenStream>,
+    ident: &str,
+) -> (Option<TokenStream>, Option<TokenStream>) {
+    let field_ident = f.get_ident(i, object_prefix.is_none());
+    let field_ident_str = field_ident.to_string();
+    let field_assert = f.assert.as_ref().map(|v| {
+        let return_error = assertion_failed(v, ident, &field_ident_str, None);
+        quote! {
+            if (!(#v)) {
+                #return_error
+            } else {
+                // do nothing
+            }
+        }
+    });
+    let field_assert_eq = f.assert_eq.as_ref().map(|v| {
+        let return_error = assertion_failed(v, ident, &field_ident_str, Some(&field_ident));
+        quote! {
+            if (!(*(#field_ident) == (#v))) {
+                #return_error
+            } else {
+                // do nothing
+            }
+        }
+    });
+    (field_assert, field_assert_eq)
+}
+
 /// A little-endian `Lsb0` run of whole bytes: where no bits wait to be
 /// written, each field's bits into one integer, the first field lowest,
 /// written as little-endian bytes in one call. Otherwise the fields' own
@@ -545,6 +578,7 @@ fn emit_lsb_run_write(
     let crate_ = super::get_crate_name();
     let total: usize = run.iter().map(|field| field.bits).sum();
     let bytes = total / 8;
+    let ident_str = ident.to_string();
     let mut checks = TokenStream::new();
     let mut terms = Vec::with_capacity(run.len());
     let mut fallback = TokenStream::new();
@@ -555,9 +589,12 @@ fn emit_lsb_run_write(
         let value = quote! { (*(#object_prefix #field_ident) as u64) };
         let bits = field.bits;
         let mask = super::low_mask(bits);
-        // Every field keeps the rejection its own write performs, in field
-        // order. A field that fills its type cannot fail it. The write of a
-        // `u8` words it as the unordered write.
+        // Every field keeps the assertions and the rejection its own write
+        // performs, in field order. A field that fills its type cannot fail
+        // the rejection. The write of a `u8` words it as the unordered write.
+        let (assert, assert_eq) = write_assertions(f, start + offset, object_prefix, &ident_str);
+        checks.extend(assert);
+        checks.extend(assert_eq);
         let ordered = !matches!(&field.ty, syn::Type::Path(p) if p.path.is_ident("u8"));
         checks.extend(quote! {
             ::#crate_::writer::check_bit_size::<#ordered>(#value, #bits)?;
@@ -620,6 +657,10 @@ fn emit_bit_run_write(
                 quote! { ::#crate_::log::trace!("Writing: {}.{}", #ident_str, #field_ident_str); },
             );
         }
+
+        let (assert, assert_eq) = write_assertions(f, start + offset, object_prefix, &ident_str);
+        checks.extend(assert);
+        checks.extend(assert_eq);
 
         let value = match field {
             BitRunField::Primitive {
@@ -941,27 +982,7 @@ fn emit_field_write(
     let field_ident = f.get_ident(i, object_prefix.is_none());
     let field_ident_str = field_ident.to_string();
 
-    let field_assert = f.assert.as_ref().map(|v| {
-        let return_error = assertion_failed(v, ident, &field_ident_str, None);
-        quote! {
-            if (!(#v)) {
-                #return_error
-            } else {
-                // do nothing
-            }
-        }
-    });
-
-    let field_assert_eq = f.assert_eq.as_ref().map(|v| {
-        let return_error = assertion_failed(v, ident, &field_ident_str, Some(&field_ident));
-        quote! {
-            if (!(*(#field_ident) == (#v))) {
-                #return_error
-            } else {
-                // do nothing
-            }
-        }
-    });
+    let (field_assert, field_assert_eq) = write_assertions(f, i, object_prefix, ident);
 
     let trace_field_log = if cfg!(feature = "logging") {
         quote! {

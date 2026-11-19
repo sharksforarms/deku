@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Other
+
+- A run of adjacent integer fields of whole bytes, which share one `endian`, is
+  read in one call rather than one per field. On input too short for the whole
+  run, the run reports `Incomplete` for all of it
+
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 
 ### Breaking Changes

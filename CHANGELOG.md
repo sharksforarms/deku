@@ -11,6 +11,9 @@
   without a `BitSlice` copy in `Msb0`
 - A bit field with a literal `pad_bits_before` or `pad_bits_after` joins a run
   of adjacent bit fields, which reads the padding with it
+- A bit read of at most 56 bits shifts a `u64` rather than a `u128`, and an
+  enum id of a literal `bits`, big-endian, is read with a width known at
+  compile time
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

@@ -566,6 +566,8 @@ fn emit_field_reads(
             let (idents, read) = match run {
                 #[cfg(feature = "bits")]
                 ReadRun::Bits(run) => emit_bit_run_read(input, fields, i, run, ident)?,
+                #[cfg(feature = "bits")]
+                ReadRun::LsbBits(run) => emit_lsb_run_read(input, fields, i, run, ident)?,
                 ReadRun::Bytes(run) => emit_byte_run_read(fields, i, run, ident)?,
             };
             i += idents.len();
@@ -635,6 +637,62 @@ pub(crate) fn byte_array_len(input: &DekuData, f: &FieldData) -> Option<usize> {
     };
     let len = len.base10_parse::<usize>().ok()?;
     (len != 0).then_some(len)
+}
+
+/// A little-endian `Lsb0` run of whole bytes: where no bits are left over,
+/// one read of a little-endian integer, and each field from its bits, the
+/// first field lowest. Off a byte boundary, the fields' own reads.
+#[cfg(feature = "bits")]
+fn emit_lsb_run_read(
+    input: &DekuData,
+    fields: &Fields<&FieldData>,
+    start: usize,
+    run: &[super::LsbRunField],
+    ident: &TokenStream,
+) -> Result<(Vec<TokenStream>, TokenStream), syn::Error> {
+    let crate_ = super::get_crate_name();
+    let total: usize = run.iter().map(|field| field.bits).sum();
+    let bytes = total / 8;
+    let run_ident = quote::format_ident!("__deku_lsb_run_{}", start);
+
+    let mut idents = Vec::with_capacity(run.len());
+    let mut internals = Vec::with_capacity(run.len());
+    let mut extracts = Vec::with_capacity(run.len());
+    let mut fallback = TokenStream::new();
+    let mut shift = 0usize;
+    for (offset, field) in run.iter().enumerate() {
+        let f = fields.fields[start + offset];
+        let field_ident = f.get_ident(start + offset, true);
+        let internal = gen_internal_field_ident(&field_ident);
+        let ty = &field.ty;
+        let mask = super::low_mask(field.bits);
+        extracts.push(if is_bool(ty) {
+            quote! { ((#run_ident >> #shift) & 1) != 0 }
+        } else {
+            quote! { ((#run_ident >> #shift) & #mask) as #ty }
+        });
+        let (_, read) = emit_field_read(input, start + offset, f, ident, false)?;
+        fallback.extend(read);
+        idents.push(field_ident);
+        internals.push(internal);
+        shift += field.bits;
+    }
+    let read = quote! {
+        let (#(#internals,)*) = if __deku_reader.leftover.is_none() {
+            let mut __deku_lsb_bytes = [0u8; 8];
+            __deku_reader.read_bytes_const_into::<#bytes>(
+                (&mut __deku_lsb_bytes[..#bytes]).try_into().expect("a run of whole bytes"),
+                ::#crate_::ctx::Order::Lsb0,
+            )?;
+            let #run_ident = u64::from_le_bytes(__deku_lsb_bytes);
+            (#(#extracts,)*)
+        } else {
+            #fallback
+            (#(#internals,)*)
+        };
+        #(let #idents = &#internals;)*
+    };
+    Ok((idents, read))
 }
 
 /// Read all fields into one buffer, then decode each field from its slice.

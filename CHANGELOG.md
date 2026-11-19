@@ -14,6 +14,8 @@
 - A bit read of at most 56 bits shifts a `u64` rather than a `u128`, and an
   enum id of a literal `bits`, big-endian, is read with a width known at
   compile time
+- A bit run of whole bytes on a cursor at a byte boundary is read with one
+  fixed-size read in place of one read per byte
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

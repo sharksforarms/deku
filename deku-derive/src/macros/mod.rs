@@ -726,7 +726,7 @@ fn is_bool(ty: &syn::Type) -> bool {
 
 /// Check a big-endian `Msb0` field for bit batching. Unsigned integers
 /// and booleans can use their full width or a literal bit count. Fields
-/// marked `bit_field` supply their own width and cannot have nonzero padding.
+/// marked `bit_field` supply their own width.
 #[cfg(feature = "bits")]
 pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> {
     if f.any_field_set_incompatible_with_bit_run() {
@@ -1021,10 +1021,14 @@ pub(crate) fn plan_bit_runs(
         }
         // Only pack a run if at least one field needs bit-level handling.
         // The compiler checks trait-defined widths later in `batch_condition`.
-        // One field with padding is a run too: alone, the padding is a read of
-        // its own.
+        // A `bit_field` with padding is a run of its own: its type can only
+        // join a run, and the padding goes with it. A primitive alone keeps
+        // its own read and skip, which the bit reader does in fewer steps.
         let packed = run.iter().any(|f| !f.whole_width());
-        let worth_a_read = run.len() >= 2 || run.first().is_some_and(|f| f.padding() != (0, 0));
+        let worth_a_read = run.len() >= 2
+            || run.first().is_some_and(|f| {
+                matches!(f, BitRunField::BitField { .. }) && f.padding() != (0, 0)
+            });
         if worth_a_read && packed {
             let len = run.len();
             runs.insert(i, run);

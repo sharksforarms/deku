@@ -30,22 +30,22 @@ descriptive-errors = ["alloc"]
 
 [dependencies]
 deku_derive = { version = "^0.20.3", path = "deku-derive", default-features = false}
-bitvec = { version = "1.1.0", default-features = false, optional = true }
-log = { version = "0.4.28", optional = true, default-features = false }
+bitvec = { version = "1.1.1", default-features = false, optional = true }
+log = { version = "0.4.35", optional = true, default-features = false }
 no_std_io = { version = "0.9.4", default-features = false, package = "no_std_io2" }
-rustversion = "1.0.22"
+rustversion = "1.0.23"
 
 [dev-dependencies]
-rstest = "0.27"
+rstest = "0.29.1"
 hexlit = "0.5.5"
 criterion = "0.8.2"
 alloc_counter = "0.0.4"
-trybuild = "1.0.112"
-rustc-hash = "=2.1.3"
-env_logger = "0.11.8"
+trybuild = "1.0.126"
+rustc-hash = "=2.1.4"
+env_logger = "0.11.12"
 assert_hex = "0.4.1"
-log = { version = "0.4.28" }
-gungraun = "0.19.4"
+log = { version = "0.4.35" }
+gungraun = "0.20.1"
 
 # gungraun (callgrind) needs debug symbols to resolve benchmark names.
 [profile.bench]

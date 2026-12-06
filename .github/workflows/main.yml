@@ -27,6 +27,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Check crate versions match
+        shell: bash
+        run: |
+          set -euo pipefail
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          deku_version=$(jq -er '.packages[] | select(.name == "deku") | .version' <<<"$metadata")
+          derive_version=$(jq -er '.packages[] | select(.name == "deku_derive") | .version' <<<"$metadata")
+          if [[ "$deku_version" != "$derive_version" ]]; then
+            echo "::error::deku ($deku_version) and deku_derive ($derive_version) versions must match"
+            exit 1
+          fi
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 

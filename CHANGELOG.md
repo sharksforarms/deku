@@ -4,78 +4,99 @@
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 
-### Fixed
+### Breaking Changes
 
-- `Order::Lsb0` + `Endian::Little` bit alignment inconsistencies ([#657](https://github.com/sharksforarms/deku/pull/657))
-
-### Other
-
-- Don't count the value of a skipped field in DekuSize ([#707](https://github.com/sharksforarms/deku/pull/707))
-- Fix to `Reader::skip_bits` ([#690](https://github.com/sharksforarms/deku/pull/690))
-- check deku & deku-derive versions match
-- update deps
-- Improve test coverage ([#691](https://github.com/sharksforarms/deku/pull/691))
-- Fix enum all fields temp ([#697](https://github.com/sharksforarms/deku/pull/697))
-- clean the workspace's instrumented builds before coverage ([#705](https://github.com/sharksforarms/deku/pull/705))
-- Fix CI ([#706](https://github.com/sharksforarms/deku/pull/706))
-- let DekuBitField fields join a bit-field run with bit_field ([#694](https://github.com/sharksforarms/deku/pull/694))
-- Propagate reader I/O errors and some polishing ([#689](https://github.com/sharksforarms/deku/pull/689))
-- Post callgrind benchmark comparisons on pull requests ([#688](https://github.com/sharksforarms/deku/pull/688))
-- Fix id_pat first field write when the enum has an id ([#687](https://github.com/sharksforarms/deku/pull/687))
-- Add Ci grungraun; Fix 6 simple byte read regression; Add Protocol Benchmarks ([#682](https://github.com/sharksforarms/deku/pull/682))
-- remove unmaintained wee_alloc ([#686](https://github.com/sharksforarms/deku/pull/686))
-- remove align center
-- Modernize CI and development workflow with Docker, Just, and Rust 2024 ([#680](https://github.com/sharksforarms/deku/pull/680))
-- Add bound attributes to restrict derived impls ([#685](https://github.com/sharksforarms/deku/pull/685))
-- read and write a byte array in one call ([#684](https://github.com/sharksforarms/deku/pull/684))
-- read and write a run of adjacent bit fields in one call ([#677](https://github.com/sharksforarms/deku/pull/677))
-- Implement DekuContainerWrite on enums regardless of feature selection ([#681](https://github.com/sharksforarms/deku/pull/681))
-- Fix id write endianness and sub-width signed sign-extension ([#664](https://github.com/sharksforarms/deku/pull/664))
-- Restore inlining of read_bytes_const_into hot path ([#672](https://github.com/sharksforarms/deku/pull/672))
-- Fix to Reader and Writer Seek impls. ([#679](https://github.com/sharksforarms/deku/pull/679))
-- Auto-forward Order-typed ctx parameter as bit_order ([#660](https://github.com/sharksforarms/deku/pull/660))
-- Update criterion requirement from 0.7.0 to 0.8.2 ([#649](https://github.com/sharksforarms/deku/pull/649))
-- read and write bit fields as integers ([#673](https://github.com/sharksforarms/deku/pull/673))
-- Bump actions/checkout from 6 to 7 ([#675](https://github.com/sharksforarms/deku/pull/675))
-- Update rustc-hash requirement from =2.1.1 to =2.1.3 ([#674](https://github.com/sharksforarms/deku/pull/674))
-- Bump codecov/codecov-action from 4 to 7 ([#676](https://github.com/sharksforarms/deku/pull/676))
-- Update for CI ([#671](https://github.com/sharksforarms/deku/pull/671))
-- Avoid allocating in ReadExact when insufficient data ([#659](https://github.com/sharksforarms/deku/pull/659))
-- Fix bits_read sync on all seek variants ([#661](https://github.com/sharksforarms/deku/pull/661))
-- Fix incorrect DekuSize size calculation ([#670](https://github.com/sharksforarms/deku/pull/670))
-- Upgrade syn to v3, darling to v0.24 / MSRV 1.88 ([#667](https://github.com/sharksforarms/deku/pull/667))
-- zero-extend big-endian bit fields with load_be ([#666](https://github.com/sharksforarms/deku/pull/666))
-- use &raw const instead of core::ptr::addr_of ([#654](https://github.com/sharksforarms/deku/pull/654))
-- 1.85 ([#662](https://github.com/sharksforarms/deku/pull/662))
-- skip/cond + padding ([#651](https://github.com/sharksforarms/deku/pull/651))
-- Add skip(read) and skip(write) ([#648](https://github.com/sharksforarms/deku/pull/648))
-- update stale feature flag documentation ([#637](https://github.com/sharksforarms/deku/pull/637))
-
-### Breaking
-
-- Remove `Reader::end()` in favor of `Reader::try_end()`, which propagates I/O errors
+- Replace `Reader::end()` with `Reader::try_end() -> Result<bool, DekuError>`.
+  Use `reader.try_end()?` when the caller can propagate the error. Bit reads
+  and `read_all` now propagate non-EOF I/O errors.
+  ([#689](https://github.com/sharksforarms/deku/pull/689))
+- Raise the minimum supported Rust version from 1.82 to 1.88. Deku now uses
+  Rust edition 2024.
+  ([#667](https://github.com/sharksforarms/deku/pull/667), [#680](https://github.com/sharksforarms/deku/pull/680))
+- `ReadExact` for `Vec<u8>`, including the optimized `count` path, now seeks
+  to the end to check the available length before allocating. Reads that
+  previously worked with `NoSeek` now fail on that path. With `std` disabled,
+  `NoSeek` panics on this seek.
+  ([#659](https://github.com/sharksforarms/deku/pull/659))
+- An `Order` parameter in `ctx` now supplies the bit order when the type has
+  no explicit `bit_order`. Set `bit_order` explicitly if the previous behavior
+  relied on the default order.
+  ([#660](https://github.com/sharksforarms/deku/pull/660))
+- Derives with the `bits` feature disabled now reject fields that combine
+  `read_all` with `count`, `until`, or `bytes_read`. Use one read limit per field.
+  ([#689](https://github.com/sharksforarms/deku/pull/689))
 
 ### Added
 
-- `bit_field` and `DekuBitField`: a flag enum can join the single read and write
-  of a run of adjacent bit fields
+- Use `skip(read)` or `skip(write)` to skip a field in only one direction.
+  ([#648](https://github.com/sharksforarms/deku/pull/648))
+- Add extra bounds to derived implementations with `bound`, or target a
+  specific derive with `read_bound`, `write_bound`, or `size_bound`.
+  ([#685](https://github.com/sharksforarms/deku/pull/685))
+- Derive `DekuBitField` for compatible enums, such as flags, and mark fields
+  with `bit_field` to include them in a run of adjacent bit fields.
+  ([#694](https://github.com/sharksforarms/deku/pull/694))
 
 ### Fixed
 
-- `Writer`: an `Lsb0` write that ends on a byte boundary no longer reorders the
-  whole bytes of the `Msb0` write that follows it ([#677](https://github.com/sharksforarms/deku/pull/677))
-- `deku_derive`: an enum struct or tuple variant whose fields are all `temp` no longer
-  fails to compile with `E0533`
-- `DekuSize`: a `skip` field without `cond` no longer counts its value, which is
-  never read or written
+- Read little-endian fields in `Lsb0` order correctly when they cross byte
+  boundaries.
+  ([#657](https://github.com/sharksforarms/deku/pull/657))
+- Preserve byte order when an `Lsb0` write ends on a byte boundary and an
+  `Msb0` write follows.
+  ([#677](https://github.com/sharksforarms/deku/pull/677))
+- Keep `Reader::bits_read` in sync after seeks and preserve buffered state in
+  `Reader` and `Writer` when querying the stream position.
+  ([#661](https://github.com/sharksforarms/deku/pull/661), [#679](https://github.com/sharksforarms/deku/pull/679))
+- Make `Reader::skip_bits` account for buffered bytes and preserve the bit
+  offset on relative seeks from an unaligned position.
+  ([#690](https://github.com/sharksforarms/deku/pull/690))
+- Honor the configured endianness when writing enum IDs through `id_pat`.
+  When the caller supplies the ID, write the first field using its own
+  attributes. These fixes can change the bytes emitted by affected enums.
+  ([#664](https://github.com/sharksforarms/deku/pull/664), [#687](https://github.com/sharksforarms/deku/pull/687))
+- Sign-extend byte-aligned signed values read into a wider integer type,
+  such as a three-byte signed value read into an `i32`.
+  ([#664](https://github.com/sharksforarms/deku/pull/664))
+- Count the ID only once in `DekuSize` when an `id_pat` variant stores the ID
+  in its first field.
+  ([#670](https://github.com/sharksforarms/deku/pull/670))
+- Exclude unconditionally skipped field values from `DekuSize` and remove the
+  trait bound for those values. Their magic and padding still count.
+  ([#707](https://github.com/sharksforarms/deku/pull/707))
+- Generate `DekuContainerWrite` for enums even when the `bits` feature is
+  disabled.
+  ([#681](https://github.com/sharksforarms/deku/pull/681))
+- Allow derives on enum variants whose fields are all marked `temp`.
+  ([#697](https://github.com/sharksforarms/deku/pull/697))
+- Return an error for nonzero bit offsets with `bits` disabled, and include
+  error details when formatting `DekuError` without `std`.
+  ([#689](https://github.com/sharksforarms/deku/pull/689))
 
-### Other
+### Performance
 
-- A plain `[u8; N]` field is read and written in one call rather than one per
-  element, except where a partial `Lsb0` remainder precedes it
-- Bump MSRV to 1.88
-- Update syn to 3.0 and darling to 0.24
-- Added a note concerning `skip`/`cond` attributes and padding (doc)
+- Speed up bit field reads and writes by processing values as integers and
+  batching eligible adjacent fields into a single operation.
+  ([#666](https://github.com/sharksforarms/deku/pull/666), [#673](https://github.com/sharksforarms/deku/pull/673), [#677](https://github.com/sharksforarms/deku/pull/677))
+- Read and write eligible `[u8; N]` fields in a single operation.
+  ([#684](https://github.com/sharksforarms/deku/pull/684))
+
+### New Contributors
+
+Thanks to these first-time contributors:
+
+- [@seritools](https://github.com/seritools) ([#637](https://github.com/sharksforarms/deku/pull/637))
+- [@GrimOutlook](https://github.com/GrimOutlook) ([#657](https://github.com/sharksforarms/deku/pull/657))
+- [@fbergero](https://github.com/fbergero) ([#659](https://github.com/sharksforarms/deku/pull/659))
+- [@sachaw](https://github.com/sachaw) ([#660](https://github.com/sharksforarms/deku/pull/660))
+- [@PedroDeSanti](https://github.com/PedroDeSanti) ([#661](https://github.com/sharksforarms/deku/pull/661))
+- [@gusanthon](https://github.com/gusanthon) ([#664](https://github.com/sharksforarms/deku/pull/664))
+- [@paolobarbolini](https://github.com/paolobarbolini) ([#667](https://github.com/sharksforarms/deku/pull/667))
+- [@Simon-Calbert-Aerospacelab](https://github.com/Simon-Calbert-Aerospacelab) ([#677](https://github.com/sharksforarms/deku/pull/677))
+- [@JakobHilf](https://github.com/JakobHilf) ([#679](https://github.com/sharksforarms/deku/pull/679))
+- [@p-avital](https://github.com/p-avital) ([#685](https://github.com/sharksforarms/deku/pull/685))
+- [@LeHonk](https://github.com/LeHonk) ([#697](https://github.com/sharksforarms/deku/pull/697))
+- [@youdie006](https://github.com/youdie006) ([#707](https://github.com/sharksforarms/deku/pull/707))
 
 ## [0.20.3](https://github.com/sharksforarms/deku/compare/deku-v0.20.2...deku-v0.20.3) - 2026-01-15
 

@@ -42,6 +42,69 @@ impl DekuReader<'_, ReadExact> for Vec<u8> {
     }
 }
 
+/// The read of a `count` of a primitive of `N` bytes, without bits or a byte
+/// left over from an earlier read: one read of whole elements per chunk of
+/// [`COUNT_CHUNK_BYTES`], in place of one read per element.
+fn read_count_of_primitive<T, const N: usize, R: Read + Seek>(
+    reader: &mut Reader<R>,
+    count: usize,
+    from_bytes: impl Fn([u8; N]) -> T,
+) -> Result<Vec<T>, DekuError> {
+    let mut values = Vec::with_capacity(count);
+    let mut buf = [0u8; COUNT_CHUNK_BYTES];
+    while values.len() < count {
+        let elements = (count - values.len()).min(COUNT_CHUNK_BYTES / N);
+        let bytes = &mut buf[..elements * N];
+        if let Err(e) = reader.as_mut().read_exact(bytes) {
+            // As the read of the element that ran short reports it.
+            if e.kind() == no_std_io::io::ErrorKind::UnexpectedEof {
+                return Err(DekuError::Incomplete(NeedSize::new(N * 8)));
+            }
+            return Err(DekuError::Io(e.kind()));
+        }
+        reader.bits_read += bytes.len() * 8;
+        values.extend(
+            bytes
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .map(|chunk| from_bytes(*chunk)),
+        );
+    }
+    Ok(values)
+}
+
+/// The bytes that [`read_count_of_primitive`] reads at once.
+const COUNT_CHUNK_BYTES: usize = 256;
+
+macro_rules! ImplReadExactPrimitive {
+    ($($typ:ty),* $(,)?) => {$(
+        impl DekuReader<'_, (ReadExact, Endian)> for Vec<$typ> {
+            fn from_reader_with_ctx<R: Read + Seek>(
+                reader: &mut Reader<R>,
+                (exact, endian): (ReadExact, Endian),
+            ) -> Result<Self, DekuError> {
+                // Bits or a byte from an earlier read wait in the reader, which
+                // the read of each element takes first.
+                if reader.leftover.is_some() {
+                    return Self::from_reader_with_ctx(
+                        reader,
+                        (Limit::<$typ, fn(&$typ) -> bool>::new_count(exact.0), endian),
+                    );
+                }
+                const N: usize = core::mem::size_of::<$typ>();
+                if endian.is_le() {
+                    read_count_of_primitive::<$typ, N, R>(reader, exact.0, <$typ>::from_le_bytes)
+                } else {
+                    read_count_of_primitive::<$typ, N, R>(reader, exact.0, <$typ>::from_be_bytes)
+                }
+            }
+        }
+    )*};
+}
+
+ImplReadExactPrimitive!(u16, u32, u64, u128, i8, i16, i32, i64, i128, f32, f64);
+
 impl DekuReader<'_, ReadToEnd> for Vec<u8> {
     fn from_reader_with_ctx<R: Read + Seek>(
         reader: &mut Reader<R>,
@@ -361,6 +424,94 @@ mod tests {
             }
         }
     }
+
+    /// The values, error and bits read of a `T` read through `ctx` after
+    /// `before`.
+    fn read_after<'a, T, Ctx>(
+        input: &[u8],
+        before: Before,
+        ctx: Ctx,
+    ) -> (Result<T, crate::DekuError>, usize)
+    where
+        T: DekuReader<'a, Ctx>,
+    {
+        let mut cursor = Cursor::new(input);
+        let mut reader = Reader::new(&mut cursor);
+        match before {
+            Before::Nothing => {}
+            Before::ProbedByte => {
+                let _ = reader.try_end().unwrap();
+            }
+            #[cfg(feature = "bits")]
+            Before::Bits(bits) => {
+                let _ = reader.read_bits(bits, Order::Msb0).unwrap();
+            }
+        }
+        let result = T::from_reader_with_ctx(&mut reader, ctx);
+        (result, reader.bits_read)
+    }
+
+    /// A `count` of a primitive read through `ReadExact` gives what a read of
+    /// each element gives: the values and bits read, or the same error where the
+    /// input runs short. The counts cross the chunk of the bulk read.
+    macro_rules! read_exact_matches_each_element {
+        ($name:ident, $typ:ty) => {
+            #[test]
+            fn $name() {
+                const N: usize = core::mem::size_of::<$typ>();
+                let input: Vec<u8> = (0..(COUNT_CHUNK_BYTES * 3) as u32)
+                    .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                    .collect();
+                let befores = [Before::Nothing, Before::ProbedByte].into_iter();
+                #[cfg(feature = "bits")]
+                let befores = befores.chain([Before::Bits(3)]);
+                let befores: Vec<Before> = befores.collect();
+                let most = (input.len() - 1) / N;
+                let counts = [0, 1, 2, COUNT_CHUNK_BYTES / N - 1, COUNT_CHUNK_BYTES / N]
+                    .into_iter()
+                    .chain([COUNT_CHUNK_BYTES / N + 1, most, most + 1, most + 5]);
+                for count in counts {
+                    for &before in &befores {
+                        for endian in [Endian::Little, Endian::Big] {
+                            let each = read_after::<Vec<$typ>, _>(
+                                &input,
+                                before,
+                                (Limit::<$typ, fn(&$typ) -> bool>::new_count(count), endian),
+                            );
+                            let bulk = read_after::<Vec<$typ>, _>(
+                                &input,
+                                before,
+                                (ReadExact(count), endian),
+                            );
+                            let context = format!("{count} after {before:?}, {endian:?}");
+                            match (&bulk, &each) {
+                                ((Ok(bulk_values), _), (Ok(each_values), _)) => {
+                                    let bytes = |values: &Vec<$typ>| -> Vec<u8> {
+                                        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+                                    };
+                                    assert_eq!(bytes(bulk_values), bytes(each_values), "{context}");
+                                    assert_eq!(bulk.1, each.1, "{context}");
+                                }
+                                ((Err(bulk_error), _), (Err(each_error), _)) => {
+                                    assert_eq!(bulk_error, each_error, "{context}");
+                                }
+                                _ => panic!("one read failed and one did not: {context}"),
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    read_exact_matches_each_element!(read_exact_u16_matches_each_element, u16);
+    read_exact_matches_each_element!(read_exact_u32_matches_each_element, u32);
+    read_exact_matches_each_element!(read_exact_u64_matches_each_element, u64);
+    read_exact_matches_each_element!(read_exact_u128_matches_each_element, u128);
+    read_exact_matches_each_element!(read_exact_i8_matches_each_element, i8);
+    read_exact_matches_each_element!(read_exact_i16_matches_each_element, i16);
+    read_exact_matches_each_element!(read_exact_f32_matches_each_element, f32);
+    read_exact_matches_each_element!(read_exact_f64_matches_each_element, f64);
 
     #[cfg(feature = "bits")]
     #[rstest(input, limit, expected, expected_rest_bits, expected_rest_bytes,

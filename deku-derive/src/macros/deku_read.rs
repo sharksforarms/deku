@@ -1071,6 +1071,23 @@ pub(crate) fn run_assertions(
     checks
 }
 
+/// Whether `ty` is written as `Vec<u8>`, which `count` and `read_all` read in
+/// one call in place of one call per byte.
+fn is_vec_u8(ty: &syn::Type) -> bool {
+    use syn::{GenericArgument, PathArguments, Type};
+
+    if let Type::Path(type_path) = ty
+        && type_path.path.segments.len() == 1
+        && type_path.path.segments[0].ident == "Vec"
+        && let PathArguments::AngleBracketed(generic_args) = &type_path.path.segments[0].arguments
+        && generic_args.args.len() == 1
+        && let GenericArgument::Type(Type::Path(arg_path)) = &generic_args.args[0]
+    {
+        return arg_path.path.is_ident("u8");
+    }
+    false
+}
+
 fn emit_field_read(
     input: &DekuData,
     i: usize,
@@ -1219,19 +1236,7 @@ fn emit_field_read(
                 __deku_variant_id;
             }
         } else if let Some(field_count) = &f.count {
-            use syn::{GenericArgument, PathArguments, Type};
-            let mut is_vec_u8 = false;
-            if let Type::Path(type_path) = &f.ty
-                && type_path.path.segments.len() == 1
-                && type_path.path.segments[0].ident == "Vec"
-                && let PathArguments::AngleBracketed(generic_args) =
-                    &type_path.path.segments[0].arguments
-                && generic_args.args.len() == 1
-                && let GenericArgument::Type(Type::Path(arg_path)) = &generic_args.args[0]
-            {
-                is_vec_u8 = arg_path.path.is_ident("u8");
-            }
-            if is_vec_u8 {
+            if is_vec_u8(&f.ty) {
                 quote! {
                     {
                         use core::borrow::Borrow;
@@ -1274,6 +1279,10 @@ fn emit_field_read(
                     __deku_reader,
                     (::#crate_::ctx::Limit::new_until(#field_until), (#read_args))
                 )?
+            }
+        } else if f.read_all && is_vec_u8(&f.ty) {
+            quote! {
+                #type_as_deku_read::from_reader_with_ctx(__deku_reader, ::#crate_::ctx::ReadToEnd)?
             }
         } else if f.read_all {
             quote! {

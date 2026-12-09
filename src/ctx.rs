@@ -216,3 +216,6 @@ impl BitSize {
 
 /// Amount of bytes to read_exact
 pub struct ReadExact(pub usize);
+
+/// Read the bytes up to the end of the reader
+pub struct ReadToEnd;

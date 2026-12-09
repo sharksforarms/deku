@@ -33,6 +33,8 @@
 - A bit run of whole bytes on a writer at a byte boundary is written with one
   call, and `to_slice` writes through `writer::SliceWriter`, whose fixed-size
   writes copy with a load and a store
+- A `read_all` field of `Vec<u8>` is read in one call to `read_to_end` where
+  no bits are left over, in place of one read per byte
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

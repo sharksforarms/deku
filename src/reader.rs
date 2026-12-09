@@ -576,6 +576,21 @@ impl<R: Read + Seek> Reader<R> {
         narrow_read!(self, amt)
     }
 
+    /// [`read_bits_uint_msb0`](Self::read_bits_uint_msb0) for a little-endian
+    /// field, with a narrow read of its own. Where each little-endian field
+    /// called the shared narrow read, LLVM stopped inlining it into the
+    /// big-endian fields, which then paid for a call.
+    #[inline(always)]
+    #[cfg(feature = "bits")]
+    pub(crate) fn read_bits_uint_msb0_for_le(&mut self, amt: usize) -> Result<u64, DekuError> {
+        debug_assert!((1..=64).contains(&amt));
+        if amt <= NARROW_BITS {
+            narrow_read!(self, amt)
+        } else {
+            self.read_bits_uint_msb0_wide(amt)
+        }
+    }
+
     /// [`read_bits_uint_msb0`](Self::read_bits_uint_msb0) of any width.
     #[inline]
     #[cfg(feature = "bits")]

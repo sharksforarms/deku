@@ -4,6 +4,9 @@
 
 ### Other
 
+- A little-endian bit field in `Msb0`, the default bit order, is read as an
+  integer, as a big-endian one is, in place of one bit at a time through a
+  `BitSlice`
 - A bit write that ends on whole bytes writes them from `to_be_bytes`, in place
   of a loop that shifts out one byte at a time
 - A run of adjacent integer fields of whole bytes, which share one `endian`, is

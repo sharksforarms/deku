@@ -142,12 +142,10 @@ impl<W: Write + Seek> Writer<W> {
         let whole = have / 8;
         let rest = have % 8;
         if whole != 0 {
-            let mut buf = [0u8; 9];
-            let aligned = acc >> rest;
-            for (i, slot) in buf[..whole].iter_mut().enumerate() {
-                *slot = (aligned >> ((whole - 1 - i) * 8)) as u8;
-            }
-            self.inner.write_all(&buf[..whole])?;
+            // The low `whole` bytes of the big-endian bytes, with no loop of
+            // shifts for the compiler to keep or unroll.
+            let bytes = (acc >> rest).to_be_bytes();
+            self.inner.write_all(&bytes[bytes.len() - whole..])?;
             self.bits_written += whole * 8;
         }
 
@@ -508,6 +506,13 @@ impl<W: Write + Seek> Writer<W> {
     pub fn finalize(&mut self) -> Result<(), DekuError> {
         #[cfg(feature = "bits")]
         {
+            // With no bits pending there is nothing to pad. The write of no
+            // bits below cost about 225 instructions, at the end of each
+            // `to_bytes` and `to_slice`.
+            if self.leftover.0.is_empty() {
+                self.leftover.1 = Order::Msb0;
+                return Ok(());
+            }
             let padded = bitarr!(u8, Msb0; 0; 8);
             debug_assert!(self.leftover.0.len() < 8);
             let len = (8 - self.leftover.0.len()) % 8;

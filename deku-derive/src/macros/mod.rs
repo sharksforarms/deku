@@ -835,16 +835,40 @@ pub(crate) fn const_id_bits(_: &DekuData) -> Option<usize> {
     None
 }
 
-/// One field of a little-endian `Lsb0` run: its width and its type.
+/// One field of a little-endian `Lsb0` run: its width, its type, and the
+/// run-time checks its `endian` and `bit_order` need where a `ctx` gives them.
 #[cfg(feature = "bits")]
 pub(crate) struct LsbRunField {
     pub(crate) bits: usize,
     pub(crate) ty: syn::Type,
+    pub(crate) guards: Vec<TokenStream>,
+}
+
+/// The run-time condition that a run's fields are little-endian and `Lsb0`:
+/// `true` where every field says so with a literal, else each distinct check
+/// once.
+#[cfg(feature = "bits")]
+pub(crate) fn lsb_run_guard(run: &[LsbRunField]) -> TokenStream {
+    let mut seen = std::collections::HashSet::new();
+    let guards: Vec<&TokenStream> = run
+        .iter()
+        .flat_map(|field| &field.guards)
+        .filter(|guard| seen.insert(guard.to_string()))
+        .collect();
+    if guards.is_empty() {
+        quote! { true }
+    } else {
+        quote! { #(#guards)&&* }
+    }
 }
 
 /// A field a little-endian `Lsb0` run can serve: a literal `bits` on an
-/// unsigned primitive, or one bit of a `bool`, explicitly little-endian and
-/// `Lsb0`, carrying nothing else.
+/// unsigned primitive, or one bit of a `bool`, little-endian and `Lsb0`,
+/// carrying nothing else.
+///
+/// A literal `endian` or `bit_order` is settled here. Any other value is a
+/// `ctx` parameter, which can be either at run time: the field joins the run
+/// with a guard, and where the guard fails the run does the fields' own reads.
 #[cfg(feature = "bits")]
 fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
     if f.any_field_set_incompatible_with_bit_run()
@@ -854,10 +878,25 @@ fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
     {
         return None;
     }
+    let crate_ = get_crate_name();
     let endian = f.endian.as_ref().or(input.endian.as_ref())?;
     let order = f.bit_order.as_ref().or(input.bit_order.as_ref())?;
-    if endian.value() != "little" || order.value() != "lsb" {
-        return None;
+    let mut guards = Vec::new();
+    match endian.value().as_str() {
+        "little" => {}
+        "big" => return None,
+        _ => {
+            let endian = gen_endian_from_str(endian).ok()?;
+            guards.push(quote! { (#endian == ::#crate_::ctx::Endian::Little) });
+        }
+    }
+    match order.value().as_str() {
+        "lsb" => {}
+        "msb" => return None,
+        _ => {
+            let order = gen_bit_order_from_str(order).ok()?;
+            guards.push(quote! { (#order == ::#crate_::ctx::Order::Lsb0) });
+        }
     }
     let syn::Type::Path(p) = &f.ty else {
         return None;
@@ -879,6 +918,7 @@ fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
     (1..=width).contains(&bits).then(|| LsbRunField {
         bits,
         ty: f.ty.clone(),
+        guards,
     })
 }
 

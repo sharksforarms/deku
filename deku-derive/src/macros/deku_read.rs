@@ -730,7 +730,8 @@ pub(crate) fn byte_array_len(input: &DekuData, f: &FieldData) -> Option<usize> {
 
 /// A little-endian `Lsb0` run of whole bytes: where no bits are left over,
 /// one read of a little-endian integer, and each field from its bits, the
-/// first field lowest. Off a byte boundary, the fields' own reads.
+/// first field lowest. Off a byte boundary, or where a `ctx` gives another
+/// byte or bit order, the fields' own reads.
 #[cfg(feature = "bits")]
 fn emit_lsb_run_read(
     input: &DekuData,
@@ -767,8 +768,9 @@ fn emit_lsb_run_read(
         internals.push(internal);
         shift += field.bits;
     }
+    let guard = super::lsb_run_guard(run);
     let read = quote! {
-        let (#(#internals,)*) = if __deku_reader.leftover.is_none() {
+        let (#(#internals,)*) = if __deku_reader.leftover.is_none() && #guard {
             let mut __deku_lsb_bytes = [0u8; 8];
             __deku_reader.read_bytes_const_into::<#bytes>(
                 (&mut __deku_lsb_bytes[..#bytes]).try_into().expect("a run of whole bytes"),

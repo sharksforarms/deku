@@ -564,8 +564,8 @@ fn write_assertions(
 
 /// A little-endian `Lsb0` run of whole bytes: where no bits wait to be
 /// written, each field's bits into one integer, the first field lowest,
-/// written as little-endian bytes in one call. Otherwise the fields' own
-/// writes.
+/// written as little-endian bytes in one call. Otherwise, or where a `ctx`
+/// gives another byte or bit order, the fields' own writes.
 #[cfg(feature = "bits")]
 fn emit_lsb_run_write(
     input: &DekuData,
@@ -610,8 +610,9 @@ fn emit_lsb_run_write(
         )?);
         shift += bits;
     }
+    let guard = super::lsb_run_guard(run);
     Ok(quote! {
-        if __deku_writer.is_aligned() {
+        if __deku_writer.is_aligned() && #guard {
             #checks
             let __deku_lsb_run: u64 = #(#terms)|*;
             __deku_writer.write_bytes(&__deku_lsb_run.to_le_bytes()[..#bytes])?;

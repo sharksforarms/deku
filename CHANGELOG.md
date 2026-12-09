@@ -25,6 +25,9 @@
   as one little-endian integer where no bits are left over. A 32-bit word of
   seven fields reads about 3000 times faster than through its fields, and is
   written as one integer where no bits wait to be written
+- Such a run also serves fields whose `endian` or `bit_order` is a `ctx`
+  parameter. The run checks the order at run time, and where it is not
+  little-endian `Lsb0`, it reads or writes through its fields
 - `Writer::is_aligned`, whether the next write starts on a byte boundary
 - A field with `assert` or `assert_eq` joins a run, which checks the assertion
   once it has read the field, and before it writes it, with the error of the

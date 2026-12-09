@@ -162,6 +162,27 @@ impl DekuWriter<(Endian, ByteSize)> for u8 {
     }
 }
 
+/// The value of a little-endian field in `Msb0` from `raw`, its `bits` bits as
+/// [`Reader::read_bits_uint_msb0`] reads them, as `DekuRead::read` gives it.
+///
+/// `BitSlice::load_le` of the same bytes gives the same value, but it loops over
+/// the bytes with a mask for each. With it, `deku_callgrind` `read_bits` took
+/// 191 instructions, and with this function 36.
+#[cfg(feature = "bits")]
+#[inline(always)]
+fn le_msb0_value(raw: u64, bits: usize) -> u64 {
+    debug_assert!((1..=64).contains(&bits));
+    // The field's bytes in the order they were read, the last one short of
+    // 8 bits with its bits at the top.
+    let mut bytes = (raw << (64 - bits)).to_be_bytes();
+    // A little-endian field keeps the bits of that last byte at the bottom.
+    let rest = bits % 8;
+    if rest != 0 {
+        bytes[bits / 8] >>= 8 - rest;
+    }
+    u64::from_le_bytes(bytes)
+}
+
 macro_rules! ImplDekuReadBits {
     ($typ:ty, $inner:ty) => {
         #[cfg(feature = "bits")]
@@ -403,6 +424,12 @@ macro_rules! ImplDekuReadBits {
                     let value = reader.read_bits_uint_msb0(size.0)? as $inner;
                     return Ok(<$typ>::from_be_bytes(value.to_be_bytes()));
                 }
+                // The same for little-endian.
+                if endian.is_le() && size.0 > 0 && size.0 <= 64 {
+                    let raw = reader.read_bits_uint_msb0_for_le(size.0)?;
+                    let value = le_msb0_value(raw, size.0) as $inner;
+                    return Ok(<$typ>::from_le_bytes(value.to_le_bytes()));
+                }
                 let mut bits = ::bitvec::array::BitArray::<[u8; { MAX_TYPE_BITS / 8 }], Msb0>::new(
                     [0; { MAX_TYPE_BITS / 8 }],
                 );
@@ -433,6 +460,12 @@ macro_rules! ImplDekuReadBits {
                 if !endian.is_le() && order == Order::Msb0 && size.0 > 0 && size.0 <= 64 {
                     let value = reader.read_bits_uint_msb0(size.0)? as $inner;
                     return Ok(<$typ>::from_be_bytes(value.to_be_bytes()));
+                }
+                // The same for little-endian.
+                if endian.is_le() && order == Order::Msb0 && size.0 > 0 && size.0 <= 64 {
+                    let raw = reader.read_bits_uint_msb0_for_le(size.0)?;
+                    let value = le_msb0_value(raw, size.0) as $inner;
+                    return Ok(<$typ>::from_le_bytes(value.to_le_bytes()));
                 }
                 let mut bits = ::bitvec::array::BitArray::<[u8; { MAX_TYPE_BITS / 8 }], Msb0>::new(
                     [0; { MAX_TYPE_BITS / 8 }],
@@ -1403,6 +1436,84 @@ mod tests {
     use crate::{native_endian, reader::Reader};
 
     static ENDIAN: Endian = Endian::new();
+
+    /// A little-endian field in `Msb0`, read from a reader, gives what
+    /// `DekuRead::read` gives from the same bits, for each width of the type,
+    /// each bit offset in a byte, and inputs of several bit patterns. The reader
+    /// then has read the same bits, and the next read gives the same value.
+    #[cfg(feature = "bits")]
+    macro_rules! le_msb0_matches_bitslice {
+        ($name:ident, $typ:ty) => {
+            #[test]
+            fn $name() {
+                const WIDTH: usize = BitSize::of::<$typ>().0;
+                let patterns: [fn(usize) -> u8; 4] = [
+                    |i| (i as u8).wrapping_mul(37) ^ 0xa5,
+                    |_| 0xff,
+                    |i| if i % 2 == 0 { 0x80 } else { 0x01 },
+                    |i| (i as u8).wrapping_mul(0x9d).rotate_left(3),
+                ];
+                for pattern in patterns {
+                    let input: Vec<u8> = (0..16).map(pattern).collect();
+                    let all = input.view_bits::<Msb0>();
+                    for offset in 0..8 {
+                        for bits in 1..=WIDTH.min(64) {
+                            let slice = &all[offset..];
+                            let (_, expected) = <$typ as DekuRead<'_, (Endian, BitSize)>>::read(
+                                slice,
+                                (Endian::Little, BitSize(bits)),
+                            )
+                            .unwrap();
+                            let next = slice[bits..bits + 3].load_be::<u8>();
+
+                            for with_order in [false, true] {
+                                let mut cursor = Cursor::new(&input[..]);
+                                let mut reader = Reader::new(&mut cursor);
+                                reader.skip_bits(offset, Order::Msb0).unwrap();
+                                let value = if with_order {
+                                    <$typ>::from_reader_with_ctx(
+                                        &mut reader,
+                                        (Endian::Little, BitSize(bits), Order::Msb0),
+                                    )
+                                } else {
+                                    <$typ>::from_reader_with_ctx(
+                                        &mut reader,
+                                        (Endian::Little, BitSize(bits)),
+                                    )
+                                }
+                                .unwrap();
+                                let context =
+                                    format!("{bits} bits at {offset}, order {with_order}");
+                                assert_eq!(
+                                    value.to_le_bytes(),
+                                    expected.to_le_bytes(),
+                                    "{context}"
+                                );
+                                assert_eq!(reader.bits_read, offset + bits, "{context}");
+                                let after = reader.read_bits_uint_msb0(3).unwrap() as u8;
+                                assert_eq!(after, next, "{context}");
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "bits")]
+    le_msb0_matches_bitslice!(le_msb0_u8_matches_bitslice, u8);
+    #[cfg(feature = "bits")]
+    le_msb0_matches_bitslice!(le_msb0_u16_matches_bitslice, u16);
+    #[cfg(feature = "bits")]
+    le_msb0_matches_bitslice!(le_msb0_u32_matches_bitslice, u32);
+    #[cfg(feature = "bits")]
+    le_msb0_matches_bitslice!(le_msb0_u64_matches_bitslice, u64);
+    #[cfg(feature = "bits")]
+    le_msb0_matches_bitslice!(le_msb0_u128_matches_bitslice, u128);
+    #[cfg(feature = "bits")]
+    le_msb0_matches_bitslice!(le_msb0_i32_matches_bitslice, i32);
+    #[cfg(feature = "bits")]
+    le_msb0_matches_bitslice!(le_msb0_f64_matches_bitslice, f64);
 
     macro_rules! TestPrimitive {
         ($test_name:ident, $typ:ty, $input:expr, $expected:expr) => {

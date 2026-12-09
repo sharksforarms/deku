@@ -35,6 +35,8 @@
   writes copy with a load and a store
 - A `read_all` field of `Vec<u8>` is read in one call to `read_to_end` where
   no bits are left over, in place of one read per byte
+- `from_bytes` reads through a closure of its own, which stays inlined where
+  other code also reads the type through a `Cursor<&[u8]>`
 
 ### Added
 

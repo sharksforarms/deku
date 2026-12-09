@@ -1127,6 +1127,11 @@ mod tests {
 
     use super::*;
 
+    /// The copies of the read body that the derived read of a type without a
+    /// ctx holds: one in `from_reader_with_ctx`, and one in the closure of
+    /// `from_bytes`.
+    const READ_COPIES: usize = 2;
+
     /// Sorts a planner result into `(index of the first field, widths)` pairs.
     fn sorted(runs: std::collections::HashMap<usize, BitRun>) -> Vec<(usize, Vec<usize>)> {
         let mut runs: Vec<_> = runs
@@ -1365,7 +1370,7 @@ mod tests {
         );
 
         let emitted = emit_deku_read(&data).unwrap().to_string();
-        assert_eq!(emitted.matches("read_bits_uint_msb0").count(), 1);
+        assert_eq!(emitted.matches("read_bits_uint_msb0").count(), READ_COPIES);
     }
 
     #[test]
@@ -1556,7 +1561,7 @@ mod tests {
         // What round-trip tests cannot show: three fields, one call.
         let data = DekuData::from_input(be_struct(&[2, 3, 3]).parse().unwrap()).unwrap();
         let emitted = emit_deku_read(&data).unwrap().to_string();
-        assert_eq!(emitted.matches("read_bits_uint_msb0").count(), 1);
+        assert_eq!(emitted.matches("read_bits_uint_msb0").count(), READ_COPIES);
 
         // And without a run, one call per field.
         let src = r#"#[deku(endian = "little")] struct Test {
@@ -1932,8 +1937,8 @@ mod tests {
         let (read, write) = emitted(
             r#"#[deku(endian = "big")] struct Test { a: u8, #[deku(bit_field)] kind: Kind, b: u8 }"#,
         );
-        for code in [&read, &write] {
-            assert_eq!(code.matches("if const").count(), 1);
+        for (code, copies) in [(&read, READ_COPIES), (&write, 1)] {
+            assert_eq!(code.matches("if const").count(), copies);
             assert!(
                 code.contains(BYTE_PATH_RULE),
                 "expected the byte-path rule in {code}"
@@ -1944,8 +1949,8 @@ mod tests {
         let (read, write) = emitted(
             r#"#[deku(endian = "big")] struct Test { #[deku(bits = 4)] a: u8, #[deku(bit_field)] kind: Kind, #[deku(bits = 4)] b: u8 }"#,
         );
-        for code in [&read, &write] {
-            assert_eq!(code.matches("if const").count(), 1);
+        for (code, copies) in [(&read, READ_COPIES), (&write, 1)] {
+            assert_eq!(code.matches("if const").count(), copies);
             assert!(
                 !code.contains(BYTE_PATH_RULE),
                 "unexpected byte-path rule in {code}"

@@ -4,6 +4,8 @@
 
 ### Other
 
+- A bit write that ends on whole bytes writes them from `to_be_bytes`, in place
+  of a loop that shifts out one byte at a time
 - A run of adjacent integer fields of whole bytes, which share one `endian`, is
   read in one call rather than one per field. On input too short for the whole
   run, the run reports `Incomplete` for all of it

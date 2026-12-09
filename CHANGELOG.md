@@ -21,6 +21,20 @@
 - `Writer::finalize` with no bits pending writes nothing, where it wrote an
   empty `BitSlice`: `to_bytes` of a struct of a few fields takes about half
   the instructions
+- A run of adjacent little-endian `Lsb0` bit fields of whole bytes is read
+  as one little-endian integer where no bits are left over. A 32-bit word of
+  seven fields reads about 3000 times faster than through its fields, and is
+  written as one integer where no bits wait to be written
+- `Writer::is_aligned`, whether the next write starts on a byte boundary
+- A field with `assert` or `assert_eq` joins a run, which checks the assertion
+  once it has read the field, and before it writes it, with the error of the
+  field's own read or write. An assertion that reads `deku::bit_offset` or
+  `deku::byte_offset` still keeps its field out
+- A bit run of whole bytes on a writer at a byte boundary is written with one
+  call, and `to_slice` writes through `writer::SliceWriter`, whose fixed-size
+  writes copy with a load and a store
+- A `read_all` field of `Vec<u8>` is read in one call to `read_to_end` where
+  no bits are left over, in place of one read per byte
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

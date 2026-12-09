@@ -142,12 +142,10 @@ impl<W: Write + Seek> Writer<W> {
         let whole = have / 8;
         let rest = have % 8;
         if whole != 0 {
-            let mut buf = [0u8; 9];
-            let aligned = acc >> rest;
-            for (i, slot) in buf[..whole].iter_mut().enumerate() {
-                *slot = (aligned >> ((whole - 1 - i) * 8)) as u8;
-            }
-            self.inner.write_all(&buf[..whole])?;
+            // The low `whole` bytes of the big-endian bytes, with no loop of
+            // shifts for the compiler to keep or unroll.
+            let bytes = (acc >> rest).to_be_bytes();
+            self.inner.write_all(&bytes[bytes.len() - whole..])?;
             self.bits_written += whole * 8;
         }
 

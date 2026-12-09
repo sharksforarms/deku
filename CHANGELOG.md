@@ -12,6 +12,9 @@
 
 ### Other
 
+- A little-endian bit field in `Msb0`, the default bit order, is read as an
+  integer, as a big-endian one is, in place of one bit at a time through a
+  `BitSlice`
 - `DekuRead` can read adjacent whole-byte integers together in groups of
   up to 64 bytes. Fields must share the same byte order and use `Msb0`.
   A context variable such as `endian` can be shared. An expression such

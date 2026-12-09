@@ -286,6 +286,18 @@ fn arm64_xdata_header_x1024(words: Vec<u8>) -> u64 {
     black_box(read_each::<Arm64XdataHeader>(black_box(&words)))
 }
 
+// A read of the same type through a `Cursor` of its own, so that
+// `from_reader_with_ctx` of a `Cursor<&[u8]>` has a second caller beside
+// `from_bytes`.
+#[library_benchmark]
+#[bench::words(xdata_headers())]
+fn arm64_xdata_header_cursor_x1024(words: Vec<u8>) -> u64 {
+    black_box(read_each_through::<Arm64XdataHeader, _>(
+        black_box(&words),
+        cursor,
+    ))
+}
+
 #[library_benchmark]
 #[bench::words(arm_calls())]
 fn arm_call_x1024(words: Vec<u8>) -> u64 {
@@ -362,6 +374,7 @@ library_benchmark_group!(
         arm_call_x1024,
         thumb_call_x1024,
         arm64_xdata_header_x1024,
+        arm64_xdata_header_cursor_x1024,
     ]
 );
 

@@ -4,6 +4,9 @@
 
 ### Other
 
+- A `count` field of `Vec<T>`, where `T` is a primitive of whole bytes such
+  as `u16` or `f32` with no `bits`, `bytes`, `ctx` or `bit_order`, is read in
+  one read per 256 bytes, in place of one read per element
 - A little-endian bit field in `Msb0`, the default bit order, is read as an
   integer, as a big-endian one is, in place of one bit at a time through a
   `BitSlice`

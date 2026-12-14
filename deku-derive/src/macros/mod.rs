@@ -21,7 +21,7 @@ pub(crate) mod deku_size;
 pub(crate) mod deku_write;
 
 #[cfg(feature = "proc-macro-crate")]
-fn get_crate_name() -> Ident {
+pub(crate) fn get_crate_name() -> Ident {
     let found_crate =
         proc_macro_crate::crate_name("deku").unwrap_or(proc_macro_crate::FoundCrate::Itself);
 
@@ -35,7 +35,7 @@ fn get_crate_name() -> Ident {
 
 // proc-macro-crate depends on std, for no_std, use default name. Sorry.
 #[cfg(not(feature = "proc-macro-crate"))]
-fn get_crate_name() -> Ident {
+pub(crate) fn get_crate_name() -> Ident {
     Ident::new("deku", Span::call_site())
 }
 

@@ -838,6 +838,45 @@ macro_rules! ForwardDekuRead {
     };
 }
 
+/// Whether the write impls of a type treat it as signed.
+#[cfg(feature = "bits")]
+macro_rules! IsSigned {
+    (Signed) => {
+        true
+    };
+    (Unsigned) => {
+        false
+    };
+}
+
+/// Returns an error where a signed value needs more than `bit_size` bits,
+/// with its sign bit.
+#[cfg(feature = "bits")]
+macro_rules! CheckSignedFits {
+    (Unsigned, $value:expr, $bit_size:expr) => {};
+    (Signed, $value:expr, $bit_size:expr) => {
+        let value = *$value;
+        let unused = if value < 0 {
+            value.leading_ones()
+        } else {
+            value.leading_zeros()
+        } as usize;
+        let needed = match value {
+            0 => 0,
+            _ => core::mem::size_of_val(&value) * 8 - unused + 1,
+        };
+        if needed > $bit_size {
+            return Err(deku_error!(
+                DekuError::InvalidParam,
+                "bit size of input is larger than requested size",
+                "{} exceeds {}",
+                needed,
+                $bit_size
+            ));
+        }
+    };
+}
+
 macro_rules! ImplDekuWrite {
     ($typ:ty, $signed_type:ident) => {
         #[cfg(feature = "bits")]
@@ -867,10 +906,15 @@ macro_rules! ImplDekuWrite {
                     ));
                 }
 
+                CheckSignedFits!($signed_type, self, bit_size);
+
                 match (endian, order) {
                     (Endian::Little, Order::Lsb0) | (Endian::Little, Order::Msb0) => {
                         let input_bits_lsb = input.view_bits::<Lsb0>();
-                        if let Some(last) = input_bits_lsb.last_one() {
+                        if let Some(last) = input_bits_lsb
+                            .last_one()
+                            .filter(|_| !IsSigned!($signed_type))
+                        {
                             let last = last + 1;
                             let max = bit_size;
                             if last > max {
@@ -900,7 +944,9 @@ macro_rules! ImplDekuWrite {
                     }
                     (Endian::Big, Order::Lsb0) => {
                         const MAX_TYPE_BITS: usize = BitSize::of::<$typ>().0;
-                        if let Some(first) = input_bits.first_one() {
+                        if let Some(first) =
+                            input_bits.first_one().filter(|_| !IsSigned!($signed_type))
+                        {
                             let max = MAX_TYPE_BITS - bit_size;
                             if max > first {
                                 return Err(deku_error!(
@@ -950,7 +996,7 @@ macro_rules! ImplDekuWrite {
                                 }
                                 None => 0,
                             };
-                            if significant > bit_size {
+                            if !IsSigned!($signed_type) && significant > bit_size {
                                 return Err(deku_error!(
                                     DekuError::InvalidParam,
                                     "bit size of input is larger than requested size",
@@ -969,7 +1015,9 @@ macro_rules! ImplDekuWrite {
                             return writer.write_bits_uint_msb0(value, bit_size);
                         }
 
-                        if let Some(first) = input_bits.first_one() {
+                        if let Some(first) =
+                            input_bits.first_one().filter(|_| !IsSigned!($signed_type))
+                        {
                             let max = MAX_TYPE_BITS - bit_size;
                             if max > first {
                                 return Err(deku_error!(
@@ -1912,7 +1960,8 @@ mod tests {
         case::little_msb_short(Endian::Little, Order::Msb0, 11_i16, 5, vec![0x58]),
         case::big_lsb_short(Endian::Big, Order::Lsb0, 11_i16, 5, vec![0x0b]),
         case::big_msb_short(Endian::Big, Order::Msb0, 11_i16, 5, vec![0x58]),
-        case::big_msb_full(Endian::Big, Order::Msb0, -100_i16, 16, vec![0xff, 0x9c])
+        case::big_msb_full(Endian::Big, Order::Msb0, -100_i16, 16, vec![0xff, 0x9c]),
+        case::little_lsb_negative(Endian::Little, Order::Lsb0, -1_i16, 1, vec![0x01])
     )]
     fn test_ordered_signed_bit_read_write(
         endian: Endian,

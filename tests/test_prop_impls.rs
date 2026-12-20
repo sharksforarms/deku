@@ -30,7 +30,6 @@ trait Fit: Sized {
     /// The value that `bits` bits hold: the low bits of an unsigned value,
     /// or the low bits sign-extended for a signed value.
     fn fit(self, bits: usize) -> Self;
-    fn is_negative(&self) -> bool;
 }
 
 macro_rules! fit_unsigned {
@@ -39,9 +38,6 @@ macro_rules! fit_unsigned {
             const WIDTH: usize = <$typ>::BITS as usize;
             fn fit(self, bits: usize) -> Self {
                 if bits == Self::WIDTH { self } else { self & ((1 << bits) - 1) }
-            }
-            fn is_negative(&self) -> bool {
-                false
             }
         }
     )*};
@@ -55,27 +51,12 @@ macro_rules! fit_signed {
                 let unused = Self::WIDTH - bits;
                 (self << unused) >> unused
             }
-            fn is_negative(&self) -> bool {
-                *self < 0
-            }
         }
     )*};
 }
 
 fit_unsigned!(u8, u16, u32, u64, u128, usize);
 fit_signed!(i8, i16, i32, i64, i128, isize);
-
-/// Known bug: a signed value read in `bits` bits sign-extends, but the
-/// write of a negative value in `bits` bits fails.
-fn writes_back<T: Fit>(value: &T) -> bool {
-    !value.is_negative()
-}
-
-/// Known bug: `Endian::Big` with `Order::Lsb0` does not round-trip a bit
-/// size above 8 that is less than the width of the type.
-fn big_lsb0_round_trips<T: Fit>(little: bool, lsb: bool, bits: usize) -> bool {
-    little || !lsb || bits <= 8 || bits >= T::WIDTH
-}
 
 /// Writes `value` after `offset` zero bits, then reads it back with the
 /// same ctx. Returns the value read and the bits read.
@@ -110,7 +91,7 @@ where
 /// read of `T` succeeds, the bytes written must be `data`.
 fn read_then_write<T, C>(data: &[u8], offset: usize, ctx: C, order: Order)
 where
-    T: DekuWriter<C> + for<'a> DekuReader<'a, C> + Fit + core::fmt::Debug,
+    T: DekuWriter<C> + for<'a> DekuReader<'a, C> + core::fmt::Debug,
     C: Copy + core::fmt::Debug,
 {
     let chunk_ctx = |bits| (Endian::Big, BitSize(bits), order);
@@ -128,9 +109,6 @@ where
     let Ok(value) = T::from_reader_with_ctx(&mut reader, ctx) else {
         return;
     };
-    if !writes_back(&value) {
-        return;
-    }
     let mut tail = Vec::new();
     while reader.bits_read < total {
         let bits = (total - reader.bits_read).min(8);
@@ -173,9 +151,6 @@ macro_rules! integer_properties {
                     .cloned()
                     .for_each(|(value, bits, offset, little, lsb)| {
                         let value = value.fit(bits);
-                        if !writes_back(&value) || !big_lsb0_round_trips::<$typ>(little, lsb, bits) {
-                            return;
-                        }
                         let ctx = (endian(little), BitSize(bits), order(lsb));
                         let (back, read) =
                             write_then_read(&value, offset, ctx, order(lsb));
@@ -196,9 +171,6 @@ macro_rules! integer_properties {
                     .cloned()
                     .for_each(|(value, size, offset, little)| {
                         let value = value.fit(size * 8);
-                        if !writes_back(&value) {
-                            return;
-                        }
                         let ctx = (endian(little), ByteSize(size));
                         let (back, read) =
                             write_then_read(&value, offset, ctx, Order::Msb0);
@@ -219,9 +191,6 @@ macro_rules! integer_properties {
                     ))
                     .cloned()
                     .for_each(|(data, bits, offset, little, lsb)| {
-                        if !big_lsb0_round_trips::<$typ>(little, lsb, bits) {
-                            return;
-                        }
                         let ctx = (endian(little), BitSize(bits), order(lsb));
                         read_then_write::<$typ, _>(&data, offset, ctx, order(lsb));
                     });
@@ -348,11 +317,8 @@ fn bools_round_trip() {
         });
 }
 
-/// Known bug, which master also has: where the order changes inside a byte
-/// and the next field goes past that byte, the field does not read back.
-/// A `u8` of 1 in 8 `Lsb0` bits after 1 `Msb0` bit reads back as 128.
+/// Where the order changes inside a byte, a field reads back.
 #[test]
-#[ignore = "known bug: a change of order inside a byte"]
 fn orders_change_inside_a_byte() {
     check!()
         .with_generator((

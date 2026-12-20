@@ -89,7 +89,7 @@ impl DekuWriter<(Endian, BitSize, Order)> for u8 {
         // Fast path, ahead of the bit-slice view: for a `u8` the checks below are
         // "does it fit" and "are there bits above `bit_size`", both of which are
         // integer comparisons. `first_one` over a bit-slice is not.
-        if order == Order::Msb0 && writer.leftover.1 == Order::Msb0 && bit_size <= MAX_TYPE_BITS {
+        if order == Order::Msb0 && writer.can_write_bits_uint_msb0() && bit_size <= MAX_TYPE_BITS {
             if bit_size < MAX_TYPE_BITS && (*self >> bit_size) != 0 {
                 return Err(deku_error!(
                     DekuError::InvalidParam,
@@ -140,10 +140,9 @@ impl DekuWriter<(Endian, ByteSize, Order)> for u8 {
     fn to_writer<W: Write + Seek>(
         &self,
         writer: &mut Writer<W>,
-        (_, _, _): (Endian, ByteSize, Order),
+        (_, _, order): (Endian, ByteSize, Order),
     ) -> Result<(), DekuError> {
-        let input = self.to_le_bytes();
-        writer.write_bytes(&input)?;
+        writer.write_bytes_order(&self.to_le_bytes(), order)?;
         Ok(())
     }
 }
@@ -975,7 +974,7 @@ macro_rules! ImplDekuWrite {
                         // `MAX_TYPE_BITS - bit_size > first`, i.e. when
                         // `MAX_TYPE_BITS - first` (the significant bits) exceeds
                         // `bit_size`.
-                        if bit_size <= 64 && writer.leftover.1 == Order::Msb0 {
+                        if bit_size <= 64 && writer.can_write_bits_uint_msb0() {
                             let significant = match input.iter().position(|b| *b != 0) {
                                 Some(i) => {
                                     (input.len() - i) * 8 - (input[i].leading_zeros() as usize)
@@ -1039,6 +1038,18 @@ macro_rules! ImplDekuWrite {
                 writer: &mut Writer<W>,
                 (endian, size): (Endian, ByteSize),
             ) -> Result<(), DekuError> {
+                <$typ>::to_writer(self, writer, (endian, size, Order::Msb0))
+            }
+        }
+
+        /// Order is used only for a write that starts inside a byte
+        impl DekuWriter<(Endian, ByteSize, Order)> for $typ {
+            #[inline(always)]
+            fn to_writer<W: Write + Seek>(
+                &self,
+                writer: &mut Writer<W>,
+                (endian, size, order): (Endian, ByteSize, Order),
+            ) -> Result<(), DekuError> {
                 let input = match endian {
                     Endian::Little => self.to_le_bytes(),
                     Endian::Big => self.to_be_bytes(),
@@ -1061,20 +1072,8 @@ macro_rules! ImplDekuWrite {
                     &input[..size.0 as usize]
                 };
 
-                writer.write_bytes(&input)?;
+                writer.write_bytes_order(input, order)?;
                 Ok(())
-            }
-        }
-
-        /// When using Endian and ByteSize, Order is not used
-        impl DekuWriter<(Endian, ByteSize, Order)> for $typ {
-            #[inline]
-            fn to_writer<W: Write + Seek>(
-                &self,
-                writer: &mut Writer<W>,
-                (endian, size, _order): (Endian, ByteSize, Order),
-            ) -> Result<(), DekuError> {
-                <$typ>::to_writer(self, writer, (endian, size))
             }
         }
     };

@@ -698,4 +698,67 @@ mod tests {
         };
         f.to_bytes().unwrap();
     }
+
+    /// A change of bit order inside a byte
+    #[test]
+    fn test_order_change_inside_byte() {
+        #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
+        pub struct Mixed {
+            #[deku(bits = 1)]
+            a: u8,
+            #[deku(bits = 8, bit_order = "lsb")]
+            b: u8,
+        }
+
+        let bytes = [0x01, 0x00];
+        let (_, mixed) = Mixed::from_bytes((bytes.as_slice(), 0)).unwrap();
+        assert_eq!(mixed, Mixed { a: 0, b: 1 });
+        assert_eq!(mixed.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn lsb0_fields_after_a_plain_integer_keep_their_wire_format() {
+        #[derive(DekuWrite)]
+        #[deku(bit_order = "lsb")]
+        struct Fields {
+            #[deku(bits = 6)]
+            first: u8,
+            plain: u8,
+            #[deku(bits = 3)]
+            third: u8,
+            #[deku(bits = 7)]
+            last: u8,
+        }
+        let fields = Fields {
+            first: 0x2d,
+            plain: 0xa7,
+            third: 5,
+            last: 0x53,
+        };
+        assert_eq!(fields.to_bytes().unwrap(), [0xa7, 0xb5, 0xa7]);
+    }
+
+    #[test]
+    fn lsb0_fields_after_two_plain_integers_keep_their_wire_format() {
+        #[derive(DekuWrite)]
+        #[deku(bit_order = "lsb")]
+        struct Fields {
+            #[deku(bits = 5)]
+            first: u8,
+            plain: u8,
+            wide: u16,
+            #[deku(bits = 4)]
+            fourth: u8,
+            #[deku(bits = 7)]
+            last: u8,
+        }
+        let fields = Fields {
+            first: 0x15,
+            plain: 0xa7,
+            wide: 0x1234,
+            fourth: 0xb,
+            last: 0x53,
+        };
+        assert_eq!(fields.to_bytes().unwrap(), [0xa7, 0xa9, 0xa0, 0x9b, 0xa6]);
+    }
 }

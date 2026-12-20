@@ -16,6 +16,9 @@
   before the field's assertions. Move checks that guard the calculation to
   earlier fields.
   ([#717](https://github.com/sharksforarms/deku/pull/717))
+- `Writer`: a change of bit order inside a byte now writes the bits where the
+  reader reads them. `Msb0` bits fill the free bits of the byte from the top, and
+  `Lsb0` bits fill them from the bottom. Before, most such writes did not read back
 
 ### Other
 

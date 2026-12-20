@@ -7,7 +7,6 @@ use no_std_io::io::{Seek, SeekFrom, Write};
 #[cfg(feature = "logging")]
 use log;
 
-#[cfg(feature = "bits")]
 use crate::ctx::Order;
 
 use crate::DekuError;
@@ -60,12 +59,74 @@ fn bit_size_error<const ORDERED: bool>(value: u64, bits: usize) -> DekuError {
     }
 }
 
+/// A byte that a change of bit order filled from both ends. `Msb0` bits fill
+/// it from the top and `Lsb0` bits from the bottom, as the reader reads them.
+#[cfg(feature = "bits")]
+#[derive(Debug, Clone, Copy)]
+struct SplitByte {
+    /// The bits written so far.
+    byte: u8,
+    /// The lowest free bit, where bit 0 is the least significant.
+    low: u8,
+    /// One above the highest free bit.
+    high: u8,
+}
+
+#[cfg(feature = "bits")]
+impl SplitByte {
+    /// The byte that `leftover` starts, with its free bits on the other side.
+    fn from_leftover((bits, order): &(BoundedBitVec<[u8; 1], Msb0>, Order)) -> Self {
+        debug_assert!(!bits.is_empty() && !bits.is_full());
+        let len = bits.len() as u8;
+        let value: u8 = bits.as_bitslice().load_be();
+        match order {
+            Order::Msb0 => Self {
+                byte: value << (8 - len),
+                low: 0,
+                high: 8 - len,
+            },
+            Order::Lsb0 => Self {
+                byte: value,
+                low: len,
+                high: 8,
+            },
+        }
+    }
+
+    fn free(&self) -> usize {
+        usize::from(self.high - self.low)
+    }
+
+    /// Writes `bit` at the top of the free bits.
+    fn push_msb0(&mut self, bit: bool) {
+        self.high -= 1;
+        self.byte |= u8::from(bit) << self.high;
+    }
+
+    /// Writes `bit` at the bottom of the free bits.
+    fn push_lsb0(&mut self, bit: bool) {
+        self.byte |= u8::from(bit) << self.low;
+        self.low += 1;
+    }
+}
+
 /// Container to use with `from_reader`
 pub struct Writer<W: Write + Seek> {
     pub(crate) inner: W,
     /// Leftover bits
     #[cfg(feature = "bits")]
     pub leftover: (BoundedBitVec<[u8; 1], Msb0>, Order),
+    /// A byte that a change of bit order left partly written.
+    ///
+    /// While it is set, `leftover` holds the whole byte as `Lsb0`. The fast paths
+    /// refuse a pending `Lsb0` byte, so they do not need to look at this field.
+    #[cfg(feature = "bits")]
+    split: Option<SplitByte>,
+    /// The `bits_written` at which `write_bytes_order` last moved the leftover
+    /// after whole bytes, or `usize::MAX`. While this is equal to `bits_written`, a
+    /// change of bit order does not split the byte.
+    #[cfg(feature = "bits")]
+    leftover_moved_at: usize,
     /// Total bits written
     pub bits_written: usize,
 }
@@ -80,6 +141,8 @@ impl<W: Write + Seek> Seek for Writer<W> {
         if pos != SeekFrom::Current(0) {
             self.leftover.0.clear();
             self.leftover.1 = Order::Msb0;
+            self.split = None;
+            self.leftover_moved_at = usize::MAX;
         }
 
         self.inner.seek(pos)
@@ -94,6 +157,10 @@ impl<W: Write + Seek> Writer<W> {
             inner,
             #[cfg(feature = "bits")]
             leftover: (BoundedBitVec::new(), Order::Msb0),
+            #[cfg(feature = "bits")]
+            split: None,
+            #[cfg(feature = "bits")]
+            leftover_moved_at: usize::MAX,
             bits_written: 0,
         }
     }
@@ -438,6 +505,12 @@ impl<W: Write + Seek> Writer<W> {
         bits: &BitSlice<u8, Msb0>,
         order: Order,
     ) -> Result<(), DekuError> {
+        let order_changes = self.leftover.1 != order && !self.leftover.0.is_empty();
+        let leftover_moved = self.leftover_moved_at == self.bits_written;
+        if self.split.is_some() || (order_changes && !leftover_moved) {
+            return self.write_bits_split(bits, order);
+        }
+
         let result = match self.leftover.1 {
             Order::Msb0 => match order {
                 Order::Msb0 => self.write_bits_order_msb_msb(bits, order),
@@ -455,9 +528,55 @@ impl<W: Write + Seek> Writer<W> {
         // every reader of the flag can take an empty leftover as `Msb0`.
         if self.leftover.0.is_empty() {
             self.leftover.1 = Order::Msb0;
+        } else if leftover_moved {
+            self.leftover_moved_at = self.bits_written;
         }
 
         result
+    }
+
+    /// Writes `bits` into a byte that a change of bit order splits, then the
+    /// bits that do not fit through the usual paths.
+    #[cfg(feature = "bits")]
+    #[cold]
+    #[inline(never)]
+    fn write_bits_split(
+        &mut self,
+        bits: &BitSlice<u8, Msb0>,
+        order: Order,
+    ) -> Result<(), DekuError> {
+        let mut split = match self.split.take() {
+            Some(split) => split,
+            None => SplitByte::from_leftover(&self.leftover),
+        };
+        self.leftover = (BoundedBitVec::new(), Order::Msb0);
+
+        let used = core::cmp::min(split.free(), bits.len());
+        let rest = match order {
+            Order::Msb0 => {
+                let (used, rest) = bits.split_at(used);
+                used.iter().by_vals().for_each(|bit| split.push_msb0(bit));
+                rest
+            }
+            // An `Lsb0` write puts its last bit, the least significant, first.
+            Order::Lsb0 => {
+                let (rest, used) = bits.split_at(bits.len() - used);
+                used.iter()
+                    .by_vals()
+                    .rev()
+                    .for_each(|bit| split.push_lsb0(bit));
+                rest
+            }
+        };
+
+        if split.free() != 0 {
+            self.leftover = (BoundedBitVec::from_msb0_byte(split.byte, 8), Order::Lsb0);
+            self.split = Some(split);
+            return Ok(());
+        }
+        self.inner.write_all(&[split.byte])?;
+        self.bits_written += 8;
+        self.write_bits_order(rest, order)
     }
 
     /// Write all bits to `Writer` buffer if bits can fit into a byte buffer
@@ -508,6 +627,27 @@ impl<W: Write + Seek> Writer<W> {
         Ok(())
     }
 
+    /// Writes the whole bytes of an `Lsb0` integer.
+    ///
+    /// After `Lsb0` bits that end inside a byte, `buf` goes before those bits, as
+    /// it always has. The reader does not read this back.
+    #[inline(always)]
+    pub(crate) fn write_bytes_order(&mut self, buf: &[u8], order: Order) -> Result<(), DekuError> {
+        #[cfg(feature = "bits")]
+        if order == Order::Lsb0
+            && self.leftover.1 == Order::Lsb0
+            && !self.leftover.0.is_empty()
+            && self.split.is_none()
+        {
+            self.write_bits_order_lsb_msb(BitSlice::from_slice(buf), Order::Msb0)?;
+            self.leftover_moved_at = self.bits_written;
+            return Ok(());
+        }
+        #[cfg(not(feature = "bits"))]
+        let _ = order;
+        self.write_bytes(buf)
+    }
+
     /// Write all remaining bits into `Writer`, adding empty bits to the end so that we can write
     /// into a byte buffer
     #[inline]
@@ -520,6 +660,9 @@ impl<W: Write + Seek> Writer<W> {
                 return Ok(());
             }
             let padded = bitarr!(u8, Msb0; 0; 8);
+            if let Some(split) = self.split {
+                return self.write_bits_order(&padded[..split.free()], Order::Msb0);
+            }
             debug_assert!(self.leftover.0.len() < 8);
             let len = (8 - self.leftover.0.len()) % 8;
             self.write_bits_order(&padded[..len], self.leftover.1)?;
@@ -627,7 +770,7 @@ mod tests {
 
         let grouped_output = grouped.into_inner();
         let individual_output = individual.into_inner();
-        assert_eq!(grouped_output.as_slice(), &[0xb6, 0x40]);
+        assert_eq!(grouped_output.as_slice(), &[0xb5, 0x40]);
         assert_eq!(grouped_output, individual_output);
 
         let mut writer = Writer::new(Cursor::new(vec![]));
@@ -713,7 +856,7 @@ mod tests {
             .write_bits_order(&bitvec![u8, Msb0; 0, 1, 0, 1, 0, 1], Order::Msb0)
             .unwrap();
         writer.finalize().unwrap();
-        assert_eq_hex!(out_buf.into_inner(), [0b0101_0110, 0b1010_0000]);
+        assert_eq_hex!(out_buf.into_inner(), [0b0110_1010, 0b0101_0000]);
 
         let mut out_buf = Cursor::new(vec![]);
         let mut writer = Writer::new(&mut out_buf);
@@ -724,7 +867,7 @@ mod tests {
             .write_bits_order(&bitvec![u8, Msb0; 0, 1, 0, 1, 0, 1], Order::Lsb0)
             .unwrap();
         writer.finalize().unwrap();
-        assert_eq!(out_buf.into_inner(), [0b1001_0101, 0b0000_1010]);
+        assert_eq!(out_buf.into_inner(), [0b1010_1001, 0b0000_0101]);
     }
 
     #[cfg(all(feature = "alloc", feature = "bits"))]

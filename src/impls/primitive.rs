@@ -242,6 +242,25 @@ macro_rules! ImplDekuReadBits {
                 // Turning this into [0x23, 0x01] (then appending till type size)
                 debug_assert_eq!(bit_size, bit_slice.len());
                 const MAX_TYPE_BYTES: usize = core::mem::size_of::<$typ>();
+
+                // Big-endian `Lsb0` writes the value 8 bits at a time from the top, and
+                // the low `bit_size % 8` bits last. As one `Lsb0` number, the bits read
+                // hold those bytes in reverse, below the low bits.
+                if !input_is_le && order == Order::Lsb0 && bit_size > 0 {
+                    const INNER_BITS: usize = <$inner>::BITS as usize;
+                    let stream = bit_slice.load_be::<$inner>();
+                    let byte_bits = (bit_size - 1) / 8 * 8;
+                    let low = stream.checked_shr(byte_bits as u32).unwrap_or(0);
+                    let value = if byte_bits == 0 {
+                        low
+                    } else {
+                        let low_bits = bit_size - byte_bits;
+                        let bytes = stream.swap_bytes() >> (INNER_BITS - byte_bits);
+                        (bytes << low_bits) | low
+                    };
+                    return Ok((bit_size, <$typ>::from_be_bytes(value.to_be_bytes())));
+                }
+
                 if order == Order::Lsb0 {
                     let mut bits = crate::BoundedBitVec::<[u8; MAX_TYPE_BYTES], Msb0>::new();
 
@@ -252,28 +271,11 @@ macro_rules! ImplDekuReadBits {
                     }
 
                     let mut buf = [0u8; MAX_TYPE_BYTES];
-                    let skip = if input_is_le {
-                        0
-                    } else {
-                        MAX_TYPE_BYTES - bit_slice.len().div_ceil(8)
-                    };
-
-                    for (slice, slot) in bits
-                        .as_bitslice()
-                        .rchunks_exact(8)
-                        .zip(buf.iter_mut().skip(skip))
-                    {
+                    for (slice, slot) in bits.as_bitslice().rchunks_exact(8).zip(buf.iter_mut()) {
                         *slot = slice.load_be();
                     }
 
-                    // Read value
-                    let value = if input_is_le {
-                        <$typ>::from_le_bytes(buf.try_into().unwrap())
-                    } else {
-                        <$typ>::from_be_bytes(buf.try_into().unwrap())
-                    };
-
-                    Ok((bit_size, value))
+                    Ok((bit_size, <$typ>::from_le_bytes(buf)))
                 } else {
                     // Create a new BoundedBitVec from the slice and pad un-aligned chunks
                     // i.e. [10010110, 1110] -> [10010110, 00001110]
@@ -959,25 +961,9 @@ macro_rules! ImplDekuWrite {
                             }
                         }
 
-                        if bit_size <= 8 {
-                            writer.write_bits_order(
-                                &input_bits[input_bits.len() - bit_size..],
-                                order,
-                            )?;
-                        } else {
-                            let mut remaining_bits = bit_size;
-                            for chunk in input_bits.chunks(8) {
-                                if chunk.len() > remaining_bits {
-                                    writer.write_bits_order(
-                                        &chunk[chunk.len() - remaining_bits..],
-                                        order,
-                                    )?;
-                                    break;
-                                } else {
-                                    writer.write_bits_order(&chunk, order)?;
-                                }
-                                remaining_bits -= chunk.len();
-                            }
+                        // 8 bits at a time from the top, then the low `bit_size % 8` bits.
+                        for chunk in input_bits[input_bits.len() - bit_size..].chunks(8) {
+                            writer.write_bits_order(chunk, order)?;
                         }
                     }
                     (Endian::Big, Order::Msb0) => {
@@ -1845,7 +1831,8 @@ mod tests {
             0x0abc_u16,
             vec![0xbc, 0xa0]
         ),
-        case::big_lsb_unaligned(Endian::Big, Order::Lsb0, 13, 0x1001_u16, vec![0x10, 0x01]),
+        case::big_lsb_unaligned(Endian::Big, Order::Lsb0, 13, 0x1001_u16, vec![0x80, 0x01]),
+        case::big_lsb_nine(Endian::Big, Order::Lsb0, 9, 0x0002_u16, vec![0x01, 0x00]),
         case::big_msb_unaligned(Endian::Big, Order::Msb0, 12, 0x0abc_u16, vec![0xab, 0xc0]),
         case::little_lsb_full(Endian::Little, Order::Lsb0, 16, 0xabcd_u16, vec![0xcd, 0xab]),
         case::little_msb_full(Endian::Little, Order::Msb0, 16, 0xabcd_u16, vec![0xcd, 0xab]),

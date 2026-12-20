@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn test_bit_order_more_first_be() {
-        let data = vec![0x10, 0x81];
+        let data = vec![0x80, 0x81];
         let more_first = MoreFirstBe::try_from(data.as_ref()).unwrap();
         assert_eq!(
             more_first,

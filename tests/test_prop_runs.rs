@@ -1,0 +1,828 @@
+//! Property tests: each type that a run, a byte run or a bulk read serves
+//! must read and write what its twin does, whose fields keep their own reads.
+//! `seek_from_current = "0"` keeps a field out of every run.
+#![cfg(all(feature = "alloc", feature = "bits", not(miri)))]
+
+use deku::bitvec::{BitVec, Msb0};
+use deku::ctx::{BitSize, Endian, Order};
+use deku::no_std_io::Cursor;
+use deku::prelude::*;
+use proptest::prelude::*;
+
+/// Declares a struct with the fast reads and its twin without them, and a
+/// constructor of each from a tuple of the field values.
+macro_rules! twins {
+    (
+        #[deku($($top:tt)*)]
+        struct $fast:ident / $slow:ident {
+            $( #[deku($($attr:tt)*)] $field:ident : $ty:ident ),* $(,)?
+        }
+    ) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku($($top)*)]
+        struct $fast { $( #[deku($($attr)*)] $field: $ty ),* }
+
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku($($top)*)]
+        struct $slow {
+            $( #[deku(seek_from_current = "0")] #[deku($($attr)*)] $field: $ty ),*
+        }
+
+        impl $fast {
+            #[allow(clippy::too_many_arguments)]
+            fn new(($($field,)*): ($($ty,)*)) -> Self { Self { $($field),* } }
+        }
+        impl $slow {
+            #[allow(clippy::too_many_arguments)]
+            fn new(($($field,)*): ($($ty,)*)) -> Self { Self { $($field),* } }
+        }
+    };
+}
+
+/// The debug text of `value` with the twin's name made the same.
+///
+/// The size in `Incomplete` is left out: a run reports the bits of the
+/// whole run, where a field reports its own.
+fn text<T: core::fmt::Debug>(value: &T) -> String {
+    // The run's overflow message drops "bit" from the field's own message.
+    let text = format!("{value:?}")
+        .replace("Slow", "Fast")
+        .replace("larger than bit requested", "larger than requested");
+    match text.find("Incomplete(NeedSize") {
+        Some(at) => format!("{}Incomplete", &text[..at]),
+        None => text,
+    }
+}
+
+/// The value read after `offset` bits, and the bits read in total.
+fn read_at<T, C>(data: &[u8], offset: usize, ctx: C) -> String
+where
+    T: for<'a> DekuReader<'a, C> + core::fmt::Debug,
+{
+    let mut cursor = Cursor::new(data);
+    let mut reader = Reader::new(&mut cursor);
+    if offset > 0 && u8::from_reader_with_ctx(&mut reader, (Endian::Big, BitSize(offset))).is_err()
+    {
+        return String::from("no room for the offset");
+    }
+    let value = T::from_reader_with_ctx(&mut reader, ctx);
+    // Where a failed read leaves the reader is not part of its contract.
+    if value.is_err() {
+        return text(&value);
+    }
+    text(&(value, reader.bits_read))
+}
+
+/// The bytes written after `offset` zero bits, and the bits written.
+fn write_at<T, C>(value: &T, offset: usize, ctx: C) -> String
+where
+    T: DekuWriter<C>,
+{
+    let mut out = Cursor::new(Vec::new());
+    let mut writer = Writer::new(&mut out);
+    if offset > 0 {
+        0u8.to_writer(&mut writer, (Endian::Big, BitSize(offset)))
+            .unwrap();
+    }
+    let result = value
+        .to_writer(&mut writer, ctx)
+        .and_then(|()| writer.finalize());
+    // What a failed write leaves written is not part of its contract.
+    if result.is_err() {
+        return write_error(&result);
+    }
+    let bits = writer.bits_written;
+    text(&(result, bits, out.into_inner()))
+}
+
+/// `from_bytes` at a bit offset, with what is left.
+fn from_bytes<T>(data: &[u8], offset: usize) -> String
+where
+    T: for<'a> DekuContainerRead<'a> + core::fmt::Debug,
+{
+    text(&T::from_bytes((data, offset)).map(|((rest, off), v)| (rest.len(), off, v)))
+}
+
+/// The text of a failed write. A run checks each field before it writes any,
+/// so where the output also runs out of room it can report the field first.
+fn write_error<T: core::fmt::Debug>(result: &Result<T, DekuError>) -> String {
+    match result {
+        Err(DekuError::Io(_)) => String::from(OUT_OF_ROOM),
+        _ => text(result),
+    }
+}
+
+/// The text of a write that ran out of room.
+const OUT_OF_ROOM: &str = "Err(Io)";
+
+/// Asserts that two writes agree, where one that runs out of room agrees
+/// with any failed write.
+fn assert_same_write(fast: String, slow: String) -> Result<(), TestCaseError> {
+    let failed = |text: &str| text.starts_with("Err(");
+    if (fast == OUT_OF_ROOM && failed(&slow)) || (slow == OUT_OF_ROOM && failed(&fast)) {
+        return Ok(());
+    }
+    prop_assert_eq!(fast, slow);
+    Ok(())
+}
+
+/// `to_slice` into a buffer of `len` bytes, and the buffer after it.
+fn to_slice<T: DekuContainerWrite>(value: &T, len: usize) -> String {
+    let mut buf = vec![0xa5u8; len];
+    let result = value.to_slice(&mut buf);
+    if result.is_err() {
+        return write_error(&result);
+    }
+    text(&(result, buf))
+}
+
+/// `to_bits`, which writes through a `BitVec`.
+fn to_bits<T: DekuContainerWrite>(value: &T) -> String {
+    text(
+        &value
+            .to_bits()
+            .map(|bits: BitVec<u8, Msb0>| bits.iter().map(|b| *b).collect::<Vec<bool>>())
+            .map_err(|_| ()),
+    )
+}
+
+/// Asserts that two reads agree.
+fn assert_same_read(fast: String, slow: String) -> Result<(), TestCaseError> {
+    prop_assert_eq!(fast, slow);
+    Ok(())
+}
+
+/// As `assert_same_read`, where a `bit_field` that can fail sits in a run.
+/// The run reads all of its bits before the field, so on input too short for
+/// the run it reports `Incomplete` where the field reports its own error.
+/// The bit runs of deku 0.21 do the same.
+fn assert_same_read_but_short(fast: String, slow: String) -> Result<(), TestCaseError> {
+    if fast.starts_with("Err(Incomplete") && slow.starts_with("Err(") {
+        return Ok(());
+    }
+    assert_same_read(fast, slow)
+}
+
+/// Asserts that each pair of twins agrees on every read and write.
+macro_rules! assert_twins {
+    ($fast:ty, $slow:ty, $tuple:expr, $data:expr, $offset:expr, $len:expr) => {
+        assert_twins!($fast, $slow, $tuple, $data, $offset, $len, assert_same_read)
+    };
+    ($fast:ty, $slow:ty, $tuple:expr, $data:expr, $offset:expr, $len:expr, $same_read:ident) => {{
+        let (tuple, data, offset, len) = ($tuple, $data, $offset, $len);
+        $same_read(
+            read_at::<$fast, ()>(&data, offset, ()),
+            read_at::<$slow, ()>(&data, offset, ()),
+        )?;
+        $same_read(
+            from_bytes::<$fast>(&data, offset),
+            from_bytes::<$slow>(&data, offset),
+        )?;
+        let fast = <$fast>::new(tuple.clone());
+        let slow = <$slow>::new(tuple);
+        assert_same_write(write_at(&fast, offset, ()), write_at(&slow, offset, ()))?;
+        assert_same_write(to_slice(&fast, len), to_slice(&slow, len))?;
+        prop_assert_eq!(
+            fast.to_bytes().map_err(|e| text(&e)),
+            slow.to_bytes().map_err(|e| text(&e))
+        );
+        prop_assert_eq!(to_bits(&fast), to_bits(&slow));
+        // What the fast type writes, it reads back as its twin does.
+        if let (Ok(fast_bytes), Ok(slow_bytes)) = (fast.to_bytes(), slow.to_bytes()) {
+            let back = <$fast>::from_bytes((&fast_bytes, 0)).map(|(_, v)| v);
+            let slow_back = <$slow>::from_bytes((&slow_bytes, 0)).map(|(_, v)| v);
+            prop_assert_eq!(text(&back), text(&slow_back));
+            if let Ok(back) = back {
+                prop_assert_eq!(back, fast);
+            }
+        }
+    }};
+}
+
+twins! {
+    #[deku(endian = "big")]
+    struct BeFast / BeSlow {
+        #[deku(bits = 3)] a: u8,
+        #[deku(bits = 9, pad_bits_before = "2")] b: u16,
+        #[deku(bits = 1)] c: bool,
+        #[deku(bits = 17, pad_bits_after = "3")] d: u32,
+        #[deku()] e: u8,
+        #[deku(bits = 33)] f: u64,
+        #[deku(bits = 7)] g: u8,
+        #[deku(bits = 64)] h: u64,
+        #[deku(bits = 1)] i: u8,
+    }
+}
+
+twins! {
+    #[deku(endian = "little", bit_order = "lsb")]
+    struct LsbFast / LsbSlow {
+        #[deku(bits = 3)] a: u8,
+        #[deku(bits = 11)] b: u16,
+        #[deku(bits = 1)] c: bool,
+        #[deku(bits = 1)] d: u8,
+        #[deku(bits = 32)] e: u32,
+        #[deku(bits = 60)] f: u64,
+        #[deku(bits = 4)] g: u8,
+        #[deku()] h: u16,
+        #[deku(bits = 5)] i: u8,
+    }
+}
+
+twins! {
+    #[deku(endian = "little")]
+    struct LeMsbFast / LeMsbSlow {
+        #[deku(bits = 11)] a: u16,
+        #[deku(bits = 3)] b: u8,
+        #[deku(bits = 18)] c: u32,
+        #[deku(bits = 40)] d: u64,
+        #[deku(bits = 64)] e: u64,
+        #[deku(bits = 7)] f: u128,
+        #[deku(bits = 1)] g: bool,
+    }
+}
+
+twins! {
+    #[deku(endian = "little")]
+    struct LeBytesFast / LeBytesSlow {
+        #[deku()] a: u16,
+        #[deku()] b: i32,
+        #[deku()] c: u8,
+        #[deku()] d: i64,
+        #[deku()] e: u128,
+        #[deku()] f: i8,
+        #[deku(endian = "big")] g: u32,
+        #[deku(endian = "big")] h: i16,
+        #[deku()] i: u64,
+    }
+}
+
+twins! {
+    #[deku()]
+    struct DefaultBytesFast / DefaultBytesSlow {
+        #[deku()] a: u16,
+        #[deku()] b: u32,
+        #[deku(endian = "little")] c: u16,
+        #[deku(endian = "little")] d: i128,
+        #[deku(bit_order = "msb")] e: u8,
+        #[deku(bit_order = "msb")] f: u16,
+    }
+}
+
+/// Declares a struct whose fields carry assertions, and its twin. A macro
+/// cannot take the assertions as input: the field names in them would not
+/// resolve.
+macro_rules! asserted {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "big")]
+        struct $name {
+            #[deku(bits = 4, assert = "*a < 10" $(, $extra = "0")*)]
+            a: u8,
+            #[deku(bits = 4 $(, $extra = "0")*)]
+            b: u8,
+            #[deku(assert = "*c % 2 == 0" $(, $extra = "0")*)]
+            c: u16,
+            #[deku(assert_eq = "0x12" $(, $extra = "0")*)]
+            d: u8,
+            #[deku(bits = 12 $(, $extra = "0")*)]
+            e: u16,
+            #[deku(bits = 4, assert = "*f != 0" $(, $extra = "0")*)]
+            f: u8,
+        }
+        impl $name {
+            fn new((a, b, c, d, e, f): (u8, u8, u16, u8, u16, u8)) -> Self {
+                Self { a, b, c, d, e, f }
+            }
+        }
+    };
+}
+
+asserted!(AssertFast);
+asserted!(AssertSlow, seek_from_current);
+
+/// As `asserted`, for a little-endian `Lsb0` run.
+macro_rules! lsb_asserted {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "little", bit_order = "lsb")]
+        struct $name {
+            #[deku(bits = 4, assert = "*a < 10" $(, $extra = "0")*)]
+            a: u8,
+            #[deku(bits = 12 $(, $extra = "0")*)]
+            b: u16,
+            #[deku(bits = 8, assert_eq = "0x34" $(, $extra = "0")*)]
+            c: u8,
+            #[deku(bits = 8, assert = "*d != *a" $(, $extra = "0")*)]
+            d: u8,
+        }
+        impl $name {
+            fn new((a, b, c, d): (u8, u16, u8, u8)) -> Self {
+                Self { a, b, c, d }
+            }
+        }
+    };
+}
+
+lsb_asserted!(LsbAssertFast);
+lsb_asserted!(LsbAssertSlow, seek_from_current);
+
+/// As `asserted`, for counts of primitives. `seek_from_current` does not keep
+/// a count out of the bulk read, and a `ctx` does: the twin gives each
+/// element its endian as a `ctx`.
+macro_rules! counted {
+    ($name:ident, $little:meta, $big:meta) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        struct $name {
+            n: u8,
+            #[deku(count = "n")]
+            #[$little]
+            a: Vec<u16>,
+            #[deku(count = "n")]
+            #[$big]
+            b: Vec<i32>,
+            #[deku(count = "n")]
+            #[$little]
+            c: Vec<u64>,
+            #[deku(count = "*n as usize * 40")]
+            #[$big]
+            d: Vec<u16>,
+            #[deku(count = "n")]
+            #[$little]
+            e: Vec<f32>,
+            #[deku(count = "n")]
+            #[$big]
+            f: Vec<i8>,
+        }
+        impl $name {
+            #[allow(clippy::type_complexity)]
+            fn new(
+                (n, a, b, c, d, e, f): (
+                    u8,
+                    Vec<u16>,
+                    Vec<i32>,
+                    Vec<u64>,
+                    Vec<u16>,
+                    Vec<f32>,
+                    Vec<i8>,
+                ),
+            ) -> Self {
+                Self {
+                    n,
+                    a,
+                    b,
+                    c,
+                    d,
+                    e,
+                    f,
+                }
+            }
+        }
+    };
+}
+
+counted!(CountFast, deku(endian = "little"), deku(endian = "big"));
+counted!(
+    CountSlow,
+    deku(ctx = "deku::ctx::Endian::Little"),
+    deku(ctx = "deku::ctx::Endian::Big")
+);
+
+/// One byte of a `read_all`, in a type of its own, so that the twin reads
+/// each byte with its own read.
+#[derive(Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(ctx = "_: deku::ctx::Endian")]
+struct Byte(u8);
+
+impl core::fmt::Debug for Byte {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A `read_all` of bytes after a byte of bit fields, and its twin.
+macro_rules! read_all {
+    ($name:ident, $byte:ident, $from:expr) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "big")]
+        struct $name {
+            #[deku(bits = 3)]
+            n: u8,
+            #[deku(bits = 5)]
+            m: u8,
+            #[deku(read_all)]
+            rest: Vec<$byte>,
+        }
+        impl $name {
+            fn new((n, m, rest): (u8, u8, Vec<u8>)) -> Self {
+                Self {
+                    n,
+                    m,
+                    rest: rest.into_iter().map($from).collect(),
+                }
+            }
+        }
+    };
+}
+
+read_all!(ReadAllFast, u8, |b| b);
+read_all!(ReadAllSlow, Byte, Byte);
+
+/// An enum whose id and variants are bits of a run, and its twin, which
+/// reads its id of a width given as an expression and each field on its own.
+macro_rules! instruction {
+    ($name:ident, $bits:tt $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(id_type = "u8", bits = $bits, endian = "big")]
+        enum $name {
+            #[deku(id = 0)]
+            A(#[deku(bits = 5 $(, $extra = "0")*)] u8),
+            #[deku(id = 1)]
+            B {
+                #[deku(bits = 13 $(, $extra = "0")*)]
+                x: u16,
+            },
+            #[deku(id = 2)]
+            C(#[deku($($extra = "0")*)] u8),
+            #[deku(id_pat = "3..=4")]
+            D(u8, #[deku(bits = 5 $(, $extra = "0")*)] u8),
+            #[deku(id = 5)]
+            E {
+                #[deku(bits = 1 $(, $extra = "0")*)]
+                a: bool,
+                #[deku(bits = 50 $(, $extra = "0")*)]
+                b: u64,
+                #[deku(bits = 4 $(, $extra = "0")*)]
+                c: u8,
+            },
+            #[deku(id = 7)]
+            G(#[deku(bits = 3 $(, $extra = "0")*)] u8),
+            #[deku(id = 6)]
+            F(
+                #[deku(bits = 2, pad_bits_before = "3" $(, $extra = "0")*)] u8,
+                #[deku(bits = 7 $(, $extra = "0")*)] u16,
+            ),
+        }
+        impl $name {
+            fn new((which, a, b, c, d): (u8, u8, u16, u64, bool)) -> Self {
+                match which % 7 {
+                    0 => Self::A(a),
+                    1 => Self::B { x: b },
+                    2 => Self::C(a),
+                    3 => Self::D(3 + a % 2, b as u8),
+                    4 => Self::E { a: d, b: c, c: a },
+                    5 => Self::F(a, b),
+                    _ => Self::G(a),
+                }
+            }
+        }
+    };
+}
+
+instruction!(EnumFast, 3);
+instruction!(EnumSlow, "2 + 1", seek_from_current);
+
+/// A flag that joins a run as a `bit_field`.
+#[derive(Copy, Clone, Debug, PartialEq, DekuRead, DekuWrite, DekuBitField)]
+#[deku(id_type = "u8", bits = 1, endian = "big", ctx = "_: deku::ctx::Endian")]
+enum Flag {
+    #[deku(id = 0)]
+    Off,
+    #[deku(id = 1)]
+    On,
+}
+
+/// Two fields that join a run as a `bit_field`.
+#[derive(Copy, Clone, Debug, PartialEq, DekuRead, DekuWrite, DekuBitField)]
+#[deku(endian = "big", ctx = "_: deku::ctx::Endian")]
+struct Split {
+    #[deku(bits = 3)]
+    low: u8,
+    #[deku(bits = 5, pad_bits_after = "1")]
+    high: u8,
+}
+
+/// A 2-bit id with ids that no variant has, as a `bit_field`.
+#[derive(Copy, Clone, Debug, PartialEq, DekuRead, DekuWrite, DekuBitField)]
+#[deku(id_type = "u8", bits = 2, endian = "big", ctx = "_: deku::ctx::Endian")]
+enum Shape {
+    #[deku(id = 0)]
+    Dot(#[deku(bits = 9)] u16),
+    #[deku(id = 1)]
+    Line(#[deku(bits = 4, pad_bits_after = "5")] u8),
+    #[deku(id = 2)]
+    Pair(#[deku(bit_field)] Split),
+}
+
+/// `bit_field` types in a run, and the twin.
+macro_rules! with_bit_fields {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "big")]
+        struct $name {
+            #[deku(bit_field $(, $extra = "0")*)]
+            flag: Flag,
+            #[deku(bits = 4 $(, $extra = "0")*)]
+            a: u8,
+            #[deku(bit_field, pad_bits_before = "2" $(, $extra = "0")*)]
+            split: Split,
+            #[deku(bit_field $(, $extra = "0")*)]
+            shape: Shape,
+            #[deku(bits = 9 $(, $extra = "0")*)]
+            b: u16,
+            #[deku(bit_field $(, $extra = "0")*)]
+            last: Flag,
+        }
+        impl $name {
+            fn new((f, a, low, high, s, b, l): (bool, u8, u8, u8, u8, u16, bool)) -> Self {
+                let flag = |on| if on { Flag::On } else { Flag::Off };
+                let split = Split { low, high };
+                let shape = match s % 3 {
+                    0 => Shape::Dot(b),
+                    1 => Shape::Line(a),
+                    _ => Shape::Pair(split),
+                };
+                Self { flag: flag(f), a, split, shape, b, last: flag(l) }
+            }
+        }
+    };
+}
+
+with_bit_fields!(BitFieldFast);
+with_bit_fields!(BitFieldSlow, seek_from_current);
+
+/// A run whose endian and bit order come from a `ctx`, and the twin.
+macro_rules! from_ctx {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(
+            endian = "endian",
+            bit_order = "order",
+            ctx = "endian: deku::ctx::Endian, order: deku::ctx::Order"
+        )]
+        struct $name {
+            #[deku(bits = 3 $(, $extra = "0")*)]
+            a: u8,
+            #[deku(bits = 13 $(, $extra = "0")*)]
+            b: u16,
+            #[deku(bits = 1 $(, $extra = "0")*)]
+            c: bool,
+            #[deku(bits = 7 $(, $extra = "0")*)]
+            d: u8,
+            #[deku(bits = 40 $(, $extra = "0")*)]
+            e: u64,
+            #[deku(bits = 3 $(, $extra = "0")*)]
+            f: u8,
+        }
+        impl $name {
+            fn new((a, b, c, d, e, f): (u8, u16, bool, u8, u64, u8)) -> Self {
+                Self { a, b, c, d, e, f }
+            }
+        }
+    };
+}
+
+from_ctx!(CtxFast);
+from_ctx!(CtxSlow, seek_from_current);
+
+/// A reader that counts the calls of `read`.
+struct Counting<'a> {
+    inner: Cursor<&'a [u8]>,
+    reads: usize,
+}
+
+impl deku::no_std_io::Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> deku::no_std_io::Result<usize> {
+        self.reads += 1;
+        self.inner.read(buf)
+    }
+}
+
+impl deku::no_std_io::Seek for Counting<'_> {
+    fn seek(&mut self, pos: deku::no_std_io::SeekFrom) -> deku::no_std_io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// The calls of `read` that a read of `T` makes.
+fn reads_of<T: for<'a> DekuReader<'a, ()>>(data: &[u8]) -> usize {
+    let mut counting = Counting {
+        inner: Cursor::new(data),
+        reads: 0,
+    };
+    let mut reader = Reader::new(&mut counting);
+    T::from_reader_with_ctx(&mut reader, ()).unwrap();
+    counting.reads
+}
+
+/// Each fast type makes fewer reads than its twin, so that the properties
+/// below test the fast reads and not two copies of the slow ones. A big-endian
+/// bit run reads one byte at a time, as its fields do, so it is not here.
+#[test]
+fn fast_types_take_the_fast_reads() {
+    let mut data = vec![0u8; 8192];
+    data[0] = 0x3f;
+    data[1] = 0x12;
+    data[2] = 0x34;
+    data[3] = 0x12;
+    data[4] = 0x34;
+    data[5] = 0x01;
+    let pairs = [
+        (
+            "Lsb",
+            reads_of::<LsbFast>(&data),
+            reads_of::<LsbSlow>(&data),
+        ),
+        (
+            "LeBytes",
+            reads_of::<LeBytesFast>(&data),
+            reads_of::<LeBytesSlow>(&data),
+        ),
+        (
+            "DefaultBytes",
+            reads_of::<DefaultBytesFast>(&data),
+            reads_of::<DefaultBytesSlow>(&data),
+        ),
+        (
+            "Count",
+            reads_of::<CountFast>(&data),
+            reads_of::<CountSlow>(&data),
+        ),
+        (
+            "ReadAll",
+            reads_of::<ReadAllFast>(&data),
+            reads_of::<ReadAllSlow>(&data),
+        ),
+    ];
+    // A big-endian bit run reads one byte at a time, so the fused enum shows
+    // in the bits it asks for where the input is short.
+    assert_eq!(
+        EnumFast::from_bytes((&[0x20], 0)).err(),
+        Some(DekuError::Incomplete(NeedSize::new(10))),
+    );
+    assert_eq!(
+        EnumSlow::from_bytes((&[0x20], 0)).err(),
+        Some(DekuError::Incomplete(NeedSize::new(13))),
+    );
+    for (name, fast, slow) in pairs {
+        println!("{name}: {fast} reads, twin {slow}");
+        assert!(fast < slow, "{name}: {fast} reads, twin {slow}");
+    }
+}
+
+proptest! {
+    // `PROPTEST_CASES` sets the cases per property. A failure prints its
+    // shrunk input, so no regression file is kept.
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn be_msb0_runs(
+        tuple: (u8, u16, bool, u32, u8, u64, u8, u64, u8),
+        data in prop::collection::vec(any::<u8>(), 0..32),
+        offset in 0usize..8,
+        len in 0usize..32,
+    ) {
+        assert_twins!(BeFast, BeSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn le_lsb0_runs(
+        tuple: (u8, u16, bool, u8, u32, u64, u8, u16, u8),
+        data in prop::collection::vec(any::<u8>(), 0..32),
+        offset in 0usize..8,
+        len in 0usize..32,
+    ) {
+        assert_twins!(LsbFast, LsbSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn le_msb0_fields(
+        tuple: (u16, u8, u32, u64, u64, u128, bool),
+        data in prop::collection::vec(any::<u8>(), 0..32),
+        offset in 0usize..8,
+        len in 0usize..32,
+    ) {
+        assert_twins!(LeMsbFast, LeMsbSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn little_endian_byte_runs(
+        tuple: (u16, i32, u8, i64, u128, i8, u32, i16, u64),
+        data in prop::collection::vec(any::<u8>(), 0..64),
+        offset in 0usize..8,
+        len in 0usize..64,
+    ) {
+        assert_twins!(LeBytesFast, LeBytesSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn default_endian_byte_runs(
+        tuple: (u16, u32, u16, i128, u8, u16),
+        data in prop::collection::vec(any::<u8>(), 0..48),
+        offset in 0usize..8,
+        len in 0usize..48,
+    ) {
+        assert_twins!(DefaultBytesFast, DefaultBytesSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn runs_with_assertions(
+        tuple: (u8, u8, u16, u8, u16, u8),
+        data in prop::collection::vec(any::<u8>(), 0..10),
+        offset in 0usize..8,
+        len in 0usize..10,
+    ) {
+        assert_twins!(AssertFast, AssertSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn lsb0_runs_with_assertions(
+        tuple: (u8, u16, u8, u8),
+        data in prop::collection::vec(any::<u8>(), 0..8),
+        offset in 0usize..8,
+        len in 0usize..8,
+    ) {
+        assert_twins!(LsbAssertFast, LsbAssertSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn counts_of_primitives(
+        n in 0u8..8,
+        data in prop::collection::vec(any::<u8>(), 0..1200),
+        offset in 0usize..8,
+        len in 0usize..64,
+    ) {
+        let n_usize = usize::from(n);
+        let tuple = (
+            n,
+            vec![0x1234u16; n_usize],
+            vec![-5i32; n_usize],
+            vec![u64::MAX; n_usize],
+            vec![7u16; n_usize * 40],
+            vec![1.5f32; n_usize],
+            vec![-1i8; n_usize],
+        );
+        assert_twins!(CountFast, CountSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn read_all_bytes(
+        tuple: (u8, u8, Vec<u8>),
+        data in prop::collection::vec(any::<u8>(), 0..32),
+        offset in 0usize..8,
+        len in 0usize..40,
+    ) {
+        assert_twins!(ReadAllFast, ReadAllSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn enums_of_bit_runs(
+        tuple: (u8, u8, u16, u64, bool),
+        data in prop::collection::vec(any::<u8>(), 0..12),
+        offset in 0usize..8,
+        len in 0usize..12,
+    ) {
+        assert_twins!(EnumFast, EnumSlow, tuple, data, offset, len);
+    }
+
+    #[test]
+    fn bit_fields_in_runs(
+        tuple: (bool, u8, u8, u8, u8, u16, bool),
+        data in prop::collection::vec(any::<u8>(), 0..8),
+        offset in 0usize..8,
+        len in 0usize..8,
+    ) {
+        assert_twins!(
+            BitFieldFast,
+            BitFieldSlow,
+            tuple,
+            data,
+            offset,
+            len,
+            assert_same_read_but_short
+        );
+    }
+
+    #[test]
+    fn runs_with_order_from_ctx(
+        tuple: (u8, u16, bool, u8, u64, u8),
+        data in prop::collection::vec(any::<u8>(), 0..12),
+        offset in 0usize..8,
+        little: bool,
+        lsb: bool,
+    ) {
+        let endian = if little { Endian::Little } else { Endian::Big };
+        let order = if lsb { Order::Lsb0 } else { Order::Msb0 };
+        let ctx = (endian, order);
+        assert_same_read(
+            read_at::<CtxFast, _>(&data, offset, ctx),
+            read_at::<CtxSlow, _>(&data, offset, ctx),
+        )?;
+        let fast = CtxFast::new(tuple);
+        let slow = CtxSlow::new(tuple);
+        assert_same_write(write_at(&fast, offset, ctx), write_at(&slow, offset, ctx))?;
+    }
+}

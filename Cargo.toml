@@ -46,6 +46,7 @@ env_logger = "0.11.12"
 assert_hex = "0.4.1"
 log = { version = "0.4.35" }
 gungraun = "0.20.1"
+proptest = "1.12"
 
 # gungraun (callgrind) needs debug symbols to resolve benchmark names.
 [profile.bench]

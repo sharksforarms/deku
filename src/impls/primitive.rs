@@ -89,7 +89,7 @@ impl DekuWriter<(Endian, BitSize, Order)> for u8 {
         // Fast path, ahead of the bit-slice view: for a `u8` the checks below are
         // "does it fit" and "are there bits above `bit_size`", both of which are
         // integer comparisons. `first_one` over a bit-slice is not.
-        if order == Order::Msb0 && writer.leftover.1 == Order::Msb0 && bit_size <= MAX_TYPE_BITS {
+        if order == Order::Msb0 && writer.can_write_bits_uint_msb0() && bit_size <= MAX_TYPE_BITS {
             if bit_size < MAX_TYPE_BITS && (*self >> bit_size) != 0 {
                 return Err(deku_error!(
                     DekuError::InvalidParam,
@@ -975,7 +975,7 @@ macro_rules! ImplDekuWrite {
                         // `MAX_TYPE_BITS - bit_size > first`, i.e. when
                         // `MAX_TYPE_BITS - first` (the significant bits) exceeds
                         // `bit_size`.
-                        if bit_size <= 64 && writer.leftover.1 == Order::Msb0 {
+                        if bit_size <= 64 && writer.can_write_bits_uint_msb0() {
                             let significant = match input.iter().position(|b| *b != 0) {
                                 Some(i) => {
                                     (input.len() - i) * 8 - (input[i].leading_zeros() as usize)

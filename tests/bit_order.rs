@@ -698,4 +698,21 @@ mod tests {
         };
         f.to_bytes().unwrap();
     }
+
+    /// A change of bit order inside a byte
+    #[test]
+    fn test_order_change_inside_byte() {
+        #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
+        pub struct Mixed {
+            #[deku(bits = 1)]
+            a: u8,
+            #[deku(bits = 8, bit_order = "lsb")]
+            b: u8,
+        }
+
+        let bytes = [0x01, 0x00];
+        let (_, mixed) = Mixed::from_bytes((bytes.as_slice(), 0)).unwrap();
+        assert_eq!(mixed, Mixed { a: 0, b: 1 });
+        assert_eq!(mixed.to_bytes().unwrap(), bytes);
+    }
 }

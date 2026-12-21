@@ -90,6 +90,29 @@ struct Arm64XdataHeader {
     code_words: u8,
 }
 
+/// `Arm64XdataHeader` with its byte and bit order from a `ctx`, as a type
+/// that a format of either byte order shares is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, DekuRead)]
+#[deku(
+    endian = "endian",
+    bit_order = "order",
+    ctx = "endian: deku::ctx::Endian, order: deku::ctx::Order"
+)]
+struct Arm64XdataHeaderCtx {
+    #[deku(bits = 18)]
+    function_length: u32,
+    #[deku(bits = 2)]
+    version: u8,
+    #[deku(bits = 1)]
+    has_exception_data: u8,
+    #[deku(bits = 1)]
+    packs_one_epilog: u8,
+    #[deku(bits = 5)]
+    epilog_count: u8,
+    #[deku(bits = 5)]
+    code_words: u8,
+}
+
 /// The top byte of an ARM `bl` that always runs.
 const ARM_BL: u8 = 0xeb;
 
@@ -197,6 +220,17 @@ impl Fold for Arm64XdataHeader {
     }
 }
 
+impl Fold for Arm64XdataHeaderCtx {
+    fn fold(&self) -> u64 {
+        u64::from(self.function_length)
+            + u64::from(self.version)
+            + u64::from(self.has_exception_data)
+            + u64::from(self.packs_one_epilog)
+            + u64::from(self.epilog_count)
+            + u64::from(self.code_words)
+    }
+}
+
 impl Fold for ArmCall {
     fn fold(&self) -> u64 {
         u64::from(self.offset) + u64::from(self.opcode)
@@ -249,6 +283,23 @@ where
     sum
 }
 
+/// Reads each `T` of `words` through a reader of its own 4 bytes, with
+/// `ctx`, as a decoder of a format of either byte order does.
+fn read_each_with_ctx<T, Ctx>(words: &[u8], ctx: Ctx) -> u64
+where
+    T: for<'a> DekuReader<'a, Ctx> + Fold,
+    Ctx: Copy,
+{
+    let mut sum: u64 = 0;
+    for word in words.as_chunks::<4>().0 {
+        let mut bytes = cursor(black_box(&word[..]));
+        let mut reader = Reader::new(&mut bytes);
+        let value = T::from_reader_with_ctx(&mut reader, ctx).expect("each word holds the form");
+        sum = sum.wrapping_add(value.fold());
+    }
+    sum
+}
+
 fn cursor(word: &[u8]) -> no_std_io::io::Cursor<&[u8]> {
     no_std_io::io::Cursor::new(word)
 }
@@ -295,6 +346,26 @@ fn arm64_xdata_header_cursor_x1024(words: Vec<u8>) -> u64 {
     black_box(read_each_through::<Arm64XdataHeader, _>(
         black_box(&words),
         cursor,
+    ))
+}
+
+#[library_benchmark]
+#[bench::words(xdata_headers())]
+fn arm64_xdata_header_ctx_le_lsb_x1024(words: Vec<u8>) -> u64 {
+    black_box(read_each_with_ctx::<Arm64XdataHeaderCtx, _>(
+        black_box(&words),
+        (deku::ctx::Endian::Little, deku::ctx::Order::Lsb0),
+    ))
+}
+
+// The same words in the other orders, where the run's guard fails and the
+// fields do their own reads.
+#[library_benchmark]
+#[bench::words(xdata_headers())]
+fn arm64_xdata_header_ctx_be_msb_x1024(words: Vec<u8>) -> u64 {
+    black_box(read_each_with_ctx::<Arm64XdataHeaderCtx, _>(
+        black_box(&words),
+        (deku::ctx::Endian::Big, deku::ctx::Order::Msb0),
     ))
 }
 
@@ -375,6 +446,8 @@ library_benchmark_group!(
         thumb_call_x1024,
         arm64_xdata_header_x1024,
         arm64_xdata_header_cursor_x1024,
+        arm64_xdata_header_ctx_le_lsb_x1024,
+        arm64_xdata_header_ctx_be_msb_x1024,
     ]
 );
 

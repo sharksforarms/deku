@@ -112,6 +112,25 @@ fn emit_struct(input: &DekuData) -> Result<TokenStream, syn::Error> {
 
     let initialize_struct = super::gen_struct_init(is_named_struct, internal_fields);
 
+    let read_body = quote! {
+        use core::convert::TryFrom;
+
+        #seek
+
+        #magic_read
+
+        #(#field_reads)*
+        let __deku_value = #initialize_struct;
+
+        Ok(__deku_value)
+    };
+
+    let unit_read_body = if input.ctx.is_some() && input.ctx_default.is_some() {
+        wrap_default_ctx(read_body.clone(), &input.ctx, &input.ctx_default)
+    } else {
+        read_body.clone()
+    };
+
     // Implement `DekuContainerRead` for types that don't need a context
     if input.ctx.is_none() || (input.ctx.is_some() && input.ctx_default.is_some()) {
         let from_reader_body = quote! {
@@ -136,7 +155,14 @@ fn emit_struct(input: &DekuData) -> Result<TokenStream, syn::Error> {
                 __deku_reader.skip_bits(__deku_input.1, ::#crate_::ctx::Order::default())?;
             }
 
-            let __deku_value = Self::from_reader_with_ctx(__deku_reader, ())?;
+            // A closure of its own keeps this read inlined here. A call of
+            // `from_reader_with_ctx` shares one copy with each other read through
+            // a `Cursor<&[u8]>`, which LLVM can stop to inline, and then the copy
+            // does not know that the reader starts with no bits left over.
+            let __deku_read = |__deku_reader: &mut ::#crate_::reader::Reader<&mut #crate_::no_std_io::Cursor<&#lifetime [u8]>>| -> core::result::Result<Self, ::#crate_::DekuError> {
+                #unit_read_body
+            };
+            let __deku_value = __deku_read(__deku_reader)?;
             let read_whole_byte = (__deku_reader.bits_read % 8) == 0;
             let idx = if read_whole_byte {
                 __deku_reader.bits_read / 8
@@ -162,19 +188,6 @@ fn emit_struct(input: &DekuData) -> Result<TokenStream, syn::Error> {
     }
 
     let (ctx_types, ctx_arg) = gen_ctx_types_and_arg(input.ctx.as_ref())?;
-
-    let read_body = quote! {
-        use core::convert::TryFrom;
-
-        #seek
-
-        #magic_read
-
-        #(#field_reads)*
-        let __deku_value = #initialize_struct;
-
-        Ok(__deku_value)
-    };
 
     tokens.extend(quote! {
         #[automatically_derived]
@@ -427,6 +440,23 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
         _ => unbatched,
     };
 
+    let read_body = quote! {
+        use core::convert::TryFrom;
+        use ::#crate_::DekuReader as _;
+
+        #magic_read
+
+        #variant_read
+
+        Ok(__deku_value)
+    };
+
+    let unit_read_body = if input.ctx.is_some() && input.ctx_default.is_some() {
+        wrap_default_ctx(read_body.clone(), &input.ctx, &input.ctx_default)
+    } else {
+        read_body.clone()
+    };
+
     // Implement `DekuContainerRead` for types that don't need a context
     if input.ctx.is_none() || (input.ctx.is_some() && input.ctx_default.is_some()) {
         let from_reader_body = quote! {
@@ -451,7 +481,14 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
                 __deku_reader.skip_bits(__deku_input.1, ::#crate_::ctx::Order::default())?;
             }
 
-            let __deku_value = Self::from_reader_with_ctx(__deku_reader, ())?;
+            // A closure of its own keeps this read inlined here. A call of
+            // `from_reader_with_ctx` shares one copy with each other read through
+            // a `Cursor<&[u8]>`, which LLVM can stop to inline, and then the copy
+            // does not know that the reader starts with no bits left over.
+            let __deku_read = |__deku_reader: &mut ::#crate_::reader::Reader<&mut #crate_::no_std_io::Cursor<&#lifetime [u8]>>| -> core::result::Result<Self, ::#crate_::DekuError> {
+                #unit_read_body
+            };
+            let __deku_value = __deku_read(__deku_reader)?;
             let read_whole_byte = (__deku_reader.bits_read % 8) == 0;
             let idx = if read_whole_byte {
                 __deku_reader.bits_read / 8
@@ -476,17 +513,6 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
         ));
     }
     let (ctx_types, ctx_arg) = gen_ctx_types_and_arg(input.ctx.as_ref())?;
-
-    let read_body = quote! {
-        use core::convert::TryFrom;
-        use ::#crate_::DekuReader as _;
-
-        #magic_read
-
-        #variant_read
-
-        Ok(__deku_value)
-    };
 
     tokens.extend(quote! {
         #[allow(non_snake_case)]

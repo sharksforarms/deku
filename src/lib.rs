@@ -774,9 +774,9 @@ pub trait DekuContainerWrite: DekuWriter<()> {
         let mut cursor = no_std_io::Cursor::new(&mut out_buf);
         let mut __deku_writer = Writer::new(&mut cursor);
         DekuWriter::to_writer(self, &mut __deku_writer, ())?;
-        let leftover = __deku_writer.leftover;
+        let pending = __deku_writer.pending_bits();
         let mut bv = bitvec::BitVec::from_slice(&out_buf);
-        bv.extend_from_bitslice(leftover.0.as_bitslice());
+        bv.extend_from_bitslice(pending.as_bitslice());
         Ok(bv)
     }
 }

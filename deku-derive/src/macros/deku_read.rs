@@ -1117,6 +1117,34 @@ pub(crate) fn run_assertions(
 /// Whether `ty` is written as `Vec<u8>`, which `count` and `read_all` read in
 /// one call in place of one call per byte.
 fn is_vec_u8(ty: &syn::Type) -> bool {
+    vec_element(ty).is_some_and(|element| element.is_ident("u8"))
+}
+
+/// Whether `ty` is written as a `Vec` of a primitive of whole bytes other than
+/// `u8`, for which deku reads a `count` in one read per chunk. `usize` and
+/// `isize` are left out, as their width depends on the target.
+fn vec_of_whole_byte_primitive(ty: &syn::Type) -> bool {
+    const ELEMENTS: [&str; 11] = [
+        "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64",
+    ];
+    vec_element(ty).is_some_and(|element| ELEMENTS.iter().any(|name| element.is_ident(name)))
+}
+
+/// Whether `f` has a `bits` attribute, which exists only with the `bits` feature.
+fn field_has_bits(f: &FieldData) -> bool {
+    #[cfg(feature = "bits")]
+    {
+        f.bits.is_some()
+    }
+    #[cfg(not(feature = "bits"))]
+    {
+        let _ = f;
+        false
+    }
+}
+
+/// The element type of `ty` where it is written as `Vec<T>`.
+fn vec_element(ty: &syn::Type) -> Option<&syn::Path> {
     use syn::{GenericArgument, PathArguments, Type};
 
     if let Type::Path(type_path) = ty
@@ -1126,9 +1154,9 @@ fn is_vec_u8(ty: &syn::Type) -> bool {
         && generic_args.args.len() == 1
         && let GenericArgument::Type(Type::Path(arg_path)) = &generic_args.args[0]
     {
-        return arg_path.path.is_ident("u8");
+        return Some(&arg_path.path);
     }
-    false
+    None
 }
 
 fn emit_field_read(
@@ -1287,6 +1315,29 @@ fn emit_field_read(
                         (
                             __deku_reader,
                             ::#crate_::ctx::ReadExact(usize::try_from(*((#field_count).borrow()))?)
+                        )?
+                    }
+                }
+            } else if !field_has_bits(f)
+                && f.bytes.is_none()
+                && f.ctx.is_none()
+                && field_bit_order.is_none()
+                && vec_of_whole_byte_primitive(&f.ty)
+            {
+                // Whole elements in one read per chunk, as `ReadExact` reads a
+                // `Vec<u8>`. An element type with only an endian has nothing
+                // else to read per element.
+                let endian = match field_endian {
+                    Some(endian) => super::gen_endian_from_str(endian)?,
+                    None => quote! { ::#crate_::ctx::Endian::default() },
+                };
+                quote! {
+                    {
+                        use core::borrow::Borrow;
+                        #type_as_deku_read::from_reader_with_ctx
+                        (
+                            __deku_reader,
+                            (::#crate_::ctx::ReadExact(usize::try_from(*((#field_count).borrow()))?), #endian)
                         )?
                     }
                 }

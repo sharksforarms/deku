@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow `assert` and `assert_eq` on a `temp` field with a `temp_value`, and
+  `assert_eq` on a `temp` field without one. The generated write code did not
+  compile.
+  ([#717](https://github.com/sharksforarms/deku/pull/717))
+
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 
 ### Breaking Changes

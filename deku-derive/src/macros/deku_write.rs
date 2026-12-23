@@ -871,7 +871,9 @@ fn emit_field_write(
         }
     });
 
-    let field_assert_eq = f.assert_eq.as_ref().map(|v| {
+    // A temp field without a `temp_value` has no value on write to compare
+    let has_value = !f.temp || f.temp_value.is_some();
+    let field_assert_eq = f.assert_eq.as_ref().filter(|_| has_value).map(|v| {
         let return_error = assertion_failed(v, ident, &field_ident_str, Some(&field_ident));
         quote! {
             if (!(*(#field_ident) == (#v))) {
@@ -986,7 +988,6 @@ fn emit_field_write(
         | (Some(crate::SkipMode::Write), Some(field_cond)) => {
             // #[deku(skip, cond = "...")] or #[deku(skip(write), cond = "...")] ==> `skip` if `cond`
             quote! {
-                #temp_decl
                 if (#field_cond) {
                     #skipping_log
                    // skipping, no write
@@ -1005,7 +1006,6 @@ fn emit_field_write(
         (Some(crate::SkipMode::Read), _) | (None, _) => {
             // #[deku(skip(read))] or no skip ==> write normally
             quote! {
-                #temp_decl
                 #field_write_normal
             }
         }
@@ -1020,6 +1020,7 @@ fn emit_field_write(
         #byte_offset
 
         #trace_field_log
+        #temp_decl
         #field_assert
         #field_assert_eq
 

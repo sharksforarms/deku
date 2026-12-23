@@ -219,3 +219,98 @@ fn test_temp_enum_all_fields_temp_tuple() {
     let ret_write: Vec<u8> = ret_read.try_into().unwrap();
     assert_eq!(test_data, ret_write);
 }
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_value_assert_eq() {
+    #[deku_derive(DekuRead, DekuWrite)]
+    #[derive(PartialEq, Debug)]
+    #[deku(endian = "big")]
+    struct TestStruct {
+        #[deku(temp, temp_value = "Self::SIZE", assert_eq = "Self::SIZE")]
+        size: u16,
+        // `size` stays in scope for the fields after it
+        #[deku(assert = "u16::from(*data) < *size")]
+        data: u8,
+    }
+
+    impl TestStruct {
+        const SIZE: u16 = 128;
+    }
+
+    let test_data: Vec<u8> = [0x00, 0x80, 0x01].to_vec();
+
+    let ret_read = TestStruct::try_from(test_data.as_slice()).unwrap();
+    assert_eq!(TestStruct { data: 0x01 }, ret_read);
+
+    let ret_write: Vec<u8> = ret_read.try_into().unwrap();
+    assert_eq!(test_data, ret_write);
+
+    let ret_read = TestStruct::try_from([0x00, 0x81, 0x01].as_slice());
+    assert!(matches!(ret_read, Err(DekuError::Assertion(_))));
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_value_assert_checked_on_write() {
+    #[deku_derive(DekuRead, DekuWrite)]
+    #[derive(PartialEq, Debug)]
+    struct TestStruct {
+        #[deku(temp, temp_value = "data.len() as u8", assert = "*size <= 2")]
+        size: u8,
+        #[deku(count = "size")]
+        data: Vec<u8>,
+    }
+
+    let test_data: Vec<u8> = [0x01, 0x02].to_vec();
+
+    let ret_read = TestStruct::try_from(test_data.as_slice()).unwrap();
+    assert_eq!(TestStruct { data: vec![0x02] }, ret_read);
+
+    let ret_write: Vec<u8> = ret_read.try_into().unwrap();
+    assert_eq!(test_data, ret_write);
+
+    let ret_write = TestStruct { data: vec![0; 3] }.to_bytes();
+    assert!(matches!(ret_write, Err(DekuError::Assertion(_))));
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_assert_eq_without_temp_value() {
+    #[deku_derive(DekuRead, DekuWrite)]
+    #[derive(PartialEq, Debug)]
+    struct TestStruct(#[deku(temp, assert_eq = "0x01")] u8, u8);
+
+    let ret_read = TestStruct::try_from([0x01, 0x02].as_slice()).unwrap();
+    assert_eq!(TestStruct(0x02), ret_read);
+
+    // nothing is written for the temp field, so there is nothing to assert
+    let ret_write: Vec<u8> = ret_read.try_into().unwrap();
+    assert_eq!(vec![0x02], ret_write);
+
+    let ret_read = TestStruct::try_from([0x03, 0x02].as_slice());
+    assert!(matches!(ret_read, Err(DekuError::Assertion(_))));
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_value_assert_eq_enum() {
+    #[deku_derive(DekuRead, DekuWrite)]
+    #[derive(PartialEq, Debug)]
+    #[deku(id_type = "u8")]
+    enum TestEnum {
+        #[deku(id = "0xAB")]
+        VarA(
+            #[deku(temp, temp_value = "0x01", assert_eq = "0x01")] u8,
+            u8,
+        ),
+    }
+
+    let test_data: Vec<u8> = [0xab, 0x01, 0x02].to_vec();
+
+    let ret_read = TestEnum::try_from(test_data.as_slice()).unwrap();
+    assert_eq!(TestEnum::VarA(0x02), ret_read);
+
+    let ret_write: Vec<u8> = ret_read.try_into().unwrap();
+    assert_eq!(test_data, ret_write);
+}

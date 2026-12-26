@@ -1368,9 +1368,15 @@ assert_eq!(vec![0xBE, 0xEF], value);
 
 # temp_value
 
-Value for temporary field
+On write, Deku evaluates `temp_value`, runs the field's [assert](#assert) and
+[assert_eq](#assert_eq) checks, then writes the value. Both checks can refer
+to the temporary field. An unconditionally skipped field with no assertions
+does not evaluate `temp_value`.
 
-Will be written on corresponding offset of the struct/enum
+To guard the calculation itself, validate its inputs on earlier fields.
+For example, put `#[deku(assert = "*divisor != 0")]` on `divisor` before
+using `temp_value = "10 / *divisor"` on a later field. An assertion on the
+temporary field runs too late to prevent division by zero.
 
 **Note**: Struct/enum must be derived with `#[deku_derive(...)]` to derive
 `DekuRead` and/or `DekuWrite`, not with `#[derive(...)]`. This is because the

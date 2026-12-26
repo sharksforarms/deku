@@ -39,6 +39,33 @@ header!(LittleUnbatched, "little", assert = "true");
 /// The number of bytes the header takes.
 const HEADER_BYTES: usize = 1 + 2 + 4 + 8 + 1 + 16;
 
+#[test]
+fn aligned_byte_run_requests_the_entire_header_in_one_read() {
+    use deku::no_std_io::{Cursor, Read};
+    use deku::noseek::NoSeek;
+
+    #[derive(Default)]
+    struct RecordingReader {
+        input: Cursor<[u8; HEADER_BYTES]>,
+        requests: Vec<usize>,
+    }
+
+    impl Read for RecordingReader {
+        fn read(&mut self, buf: &mut [u8]) -> deku::no_std_io::Result<usize> {
+            self.requests.push(buf.len());
+            self.input.read(buf)
+        }
+    }
+
+    let mut batched = NoSeek::new(RecordingReader::default());
+    BigBatched::from_reader((&mut batched, 0)).unwrap();
+    assert_eq!(batched.get_ref().requests, [HEADER_BYTES]);
+
+    let mut plain = NoSeek::new(RecordingReader::default());
+    BigUnbatched::from_reader((&mut plain, 0)).unwrap();
+    assert_eq!(plain.get_ref().requests, [1, 2, 4, 8, 1, 16]);
+}
+
 /// Deterministic pseudo-random bytes, so a failure is reproducible.
 fn wire(len: usize, seed: u32) -> Vec<u8> {
     let mut x = seed;

@@ -1594,6 +1594,409 @@ fn is_not_deku(attr: &syn::Attribute) -> bool {
         .unwrap_or(true)
 }
 
+fn meta_is_deku(meta: &Meta) -> bool {
+    meta.path()
+        .get_ident()
+        .map(|ident| ident == "deku" || ident == "deku_derive")
+        .unwrap_or(false)
+}
+
+fn meta_is_int_repr(meta: &Meta) -> bool {
+    matches!(
+        meta,
+        Meta::List(list) if list.path.is_ident("repr") && from_token(list.tokens.clone()).is_some()
+    )
+}
+
+fn parse_cfg_attr_meta(meta: &Meta) -> Option<(Meta, Vec<Meta>)> {
+    use syn::parse::Parser as _;
+
+    let Meta::List(list) = meta else {
+        return None;
+    };
+    if !list.path.is_ident("cfg_attr") {
+        return None;
+    }
+    let items = Punctuated::<Meta, syn::Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())
+        .ok()?;
+    let mut iter = items.into_iter();
+    let predicate = iter.next()?;
+    Some((predicate, iter.collect()))
+}
+
+fn meta_contains_deku(meta: &Meta) -> bool {
+    if meta_is_deku(meta) {
+        return true;
+    }
+    if let Some((_, items)) = parse_cfg_attr_meta(meta) {
+        return items.iter().any(meta_contains_deku);
+    }
+    false
+}
+
+fn meta_contains_int_repr(meta: &Meta) -> bool {
+    if meta_is_int_repr(meta) {
+        return true;
+    }
+    if let Some((_, items)) = parse_cfg_attr_meta(meta) {
+        return items.iter().any(meta_contains_int_repr);
+    }
+    false
+}
+
+fn attr_is_cfg_attr_with_deku(attr: &Attribute, include_int_repr: bool) -> bool {
+    let Some((_, items)) = parse_cfg_attr_meta(&attr.meta) else {
+        return false;
+    };
+    items
+        .iter()
+        .any(|m| meta_contains_deku(m) || (include_int_repr && meta_contains_int_repr(m)))
+}
+
+fn fields_need_cfg_proxy(fields: &syn::Fields) -> bool {
+    fields.iter().any(|field| {
+        field
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("cfg") || attr_is_cfg_attr_with_deku(attr, false))
+    })
+}
+
+fn needs_cfg_proxy(input: &syn::DeriveInput) -> bool {
+    let is_enum = matches!(input.data, syn::Data::Enum(_));
+    if !matches!(input.data, syn::Data::Struct(_) | syn::Data::Enum(_)) {
+        return false;
+    }
+    if input
+        .attrs
+        .iter()
+        .any(|attr| attr_is_cfg_attr_with_deku(attr, is_enum))
+    {
+        return true;
+    }
+    match &input.data {
+        syn::Data::Struct(input_struct) => fields_need_cfg_proxy(&input_struct.fields),
+        syn::Data::Enum(input_enum) => {
+            input_enum.variants.iter().any(|variant| {
+                variant.attrs.iter().any(|attr| {
+                    attr.path().is_ident("cfg") || attr_is_cfg_attr_with_deku(attr, false)
+                }) || fields_need_cfg_proxy(&variant.fields)
+            })
+        }
+        syn::Data::Union(_) => false,
+    }
+}
+
+fn meta_has_deku_temp(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    if !list.path.is_ident("deku") {
+        return false;
+    }
+    let Ok(items) = NestedMeta::parse_meta_list(list.tokens.clone()) else {
+        return false;
+    };
+    items.iter().any(|item| match item {
+        NestedMeta::Meta(Meta::Path(path)) => path.is_ident("temp"),
+        NestedMeta::Meta(Meta::NameValue(nv)) if nv.path.is_ident("temp") => matches!(
+            &nv.value,
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Bool(b),
+                ..
+            }) if b.value
+        ),
+        _ => false,
+    })
+}
+
+enum FieldTempStatus {
+    Never,
+    Always,
+    Conditional(Vec<Meta>),
+}
+
+fn collect_meta_temp(meta: &Meta, active_preds: &[Meta], status: &mut FieldTempStatus) {
+    if matches!(status, FieldTempStatus::Always) {
+        return;
+    }
+    if meta_has_deku_temp(meta) {
+        if active_preds.is_empty() {
+            *status = FieldTempStatus::Always;
+        } else {
+            let combined: Meta = if active_preds.len() == 1 {
+                active_preds[0].clone()
+            } else {
+                syn::parse_quote!(all(#(#active_preds),*))
+            };
+            match status {
+                FieldTempStatus::Never => *status = FieldTempStatus::Conditional(vec![combined]),
+                FieldTempStatus::Conditional(preds) => preds.push(combined),
+                FieldTempStatus::Always => {}
+            }
+        }
+        return;
+    }
+    if let Some((pred, items)) = parse_cfg_attr_meta(meta) {
+        let mut next_preds = active_preds.to_vec();
+        next_preds.push(pred);
+        for item in &items {
+            collect_meta_temp(item, &next_preds, status);
+        }
+    }
+}
+
+fn field_temp_status(field: &syn::Field) -> FieldTempStatus {
+    let mut status = FieldTempStatus::Never;
+    for attr in &field.attrs {
+        collect_meta_temp(&attr.meta, &[], &mut status);
+    }
+    status
+}
+
+fn strip_deku_from_meta(meta: &Meta) -> Option<Meta> {
+    if meta_is_deku(meta) {
+        return None;
+    }
+    if let Some((pred, items)) = parse_cfg_attr_meta(meta) {
+        let kept: Vec<Meta> = items.iter().filter_map(strip_deku_from_meta).collect();
+        if kept.is_empty() {
+            return None;
+        }
+        return Some(syn::parse_quote_spanned!(meta.span() => cfg_attr(#pred, #(#kept),*)));
+    }
+    Some(meta.clone())
+}
+
+fn strip_deku_from_attrs(attrs: &mut Vec<Attribute>) {
+    let mut result = Vec::with_capacity(attrs.len());
+    for attr in attrs.drain(..) {
+        if meta_is_deku(&attr.meta) {
+            continue;
+        }
+        if attr_is_cfg_attr_with_deku(&attr, false) {
+            if let Some(Meta::List(list)) = strip_deku_from_meta(&attr.meta) {
+                result.push(syn::parse_quote_spanned!(attr.span() => #[#list]));
+            }
+        } else {
+            result.push(attr);
+        }
+    }
+    *attrs = result;
+}
+
+fn keep_shadow_meta(meta: &Meta, keep_int_repr: bool) -> Option<Meta> {
+    if meta.path().is_ident("deku") || (keep_int_repr && meta_is_int_repr(meta)) {
+        return Some(meta.clone());
+    }
+    if let Some((pred, items)) = parse_cfg_attr_meta(meta) {
+        let kept: Vec<Meta> = items
+            .iter()
+            .filter_map(|item| keep_shadow_meta(item, keep_int_repr))
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        return Some(syn::parse_quote_spanned!(meta.span() => cfg_attr(#pred, #(#kept),*)));
+    }
+    None
+}
+
+fn keep_shadow_attrs(attrs: &mut Vec<Attribute>, keep_int_repr: bool) {
+    let mut result = Vec::new();
+    for attr in attrs.drain(..) {
+        if attr.path().is_ident("cfg")
+            || attr.path().is_ident("deku")
+            || (keep_int_repr && meta_is_int_repr(&attr.meta))
+        {
+            result.push(attr);
+        } else if let Some(Meta::List(list)) = keep_shadow_meta(&attr.meta, keep_int_repr) {
+            result.push(syn::parse_quote_spanned!(attr.span() => #[#list]));
+        }
+    }
+    *attrs = result;
+}
+
+fn remove_deku_temp_fields_cfg(
+    fields: &mut syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
+) {
+    *fields = fields
+        .clone()
+        .into_pairs()
+        .filter_map(|mut pair| match field_temp_status(pair.value()) {
+            FieldTempStatus::Always => None,
+            FieldTempStatus::Never => Some(pair),
+            FieldTempStatus::Conditional(preds) => {
+                let cfg_attr: Attribute = if preds.len() == 1 {
+                    let pred = &preds[0];
+                    syn::parse_quote!(#[cfg(not(#pred))])
+                } else {
+                    syn::parse_quote!(#[cfg(not(any(#(#preds),*)))])
+                };
+                pair.value_mut().attrs.push(cfg_attr);
+                Some(pair)
+            }
+        })
+        .collect();
+}
+
+fn strip_deku_field_attrs(fields: &mut syn::Fields) {
+    for field in fields.iter_mut() {
+        strip_deku_from_attrs(&mut field.attrs);
+    }
+}
+
+fn remove_temp_fields_cfg(fields: &mut syn::Fields) {
+    match fields {
+        syn::Fields::Named(fields) => remove_deku_temp_fields_cfg(&mut fields.named),
+        syn::Fields::Unnamed(fields) => remove_deku_temp_fields_cfg(&mut fields.unnamed),
+        syn::Fields::Unit => {}
+    }
+}
+
+fn build_shadow_item(input: &syn::DeriveInput, args: &DekuDerive) -> TokenStream {
+    let mut shadow = input.clone();
+    let target_ident = input.ident.clone();
+    let is_enum = matches!(shadow.data, syn::Data::Enum(_));
+
+    shadow.vis = syn::Visibility::Inherited;
+    shadow.ident = syn::Ident::new("__DekuDeriveShadow", target_ident.span());
+    keep_shadow_attrs(&mut shadow.attrs, is_enum);
+
+    match &mut shadow.data {
+        syn::Data::Struct(input_struct) => {
+            for field in input_struct.fields.iter_mut() {
+                field.vis = syn::Visibility::Inherited;
+                keep_shadow_attrs(&mut field.attrs, false);
+            }
+        }
+        syn::Data::Enum(input_enum) => {
+            for variant in input_enum.variants.iter_mut() {
+                keep_shadow_attrs(&mut variant.attrs, false);
+                for field in variant.fields.iter_mut() {
+                    field.vis = syn::Visibility::Inherited;
+                    keep_shadow_attrs(&mut field.attrs, false);
+                }
+            }
+        }
+        syn::Data::Union(_) => unreachable!(),
+    }
+
+    let crate_ = crate::macros::get_crate_name();
+    let mut proxy_modes = Vec::new();
+    if args.read {
+        proxy_modes.push(quote!(DekuRead));
+    }
+    if args.write {
+        proxy_modes.push(quote!(DekuWrite));
+    }
+
+    quote! {
+        const _: () = {
+            #[allow(dead_code, deprecated, non_camel_case_types, non_snake_case)]
+            #[derive(::#crate_::__DekuDeriveProxy)]
+            #[__deku_derive_proxy(#target_ident #(, #proxy_modes)*)]
+            #shadow
+        };
+    }
+}
+
+struct ProxyDeriveArgs {
+    target: syn::Ident,
+    read: bool,
+    write: bool,
+}
+
+impl syn::parse::Parse for ProxyDeriveArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let target: syn::Ident = input.parse()?;
+        let mut read = false;
+        let mut write = false;
+        while input.peek(syn::Token![,]) {
+            let _: syn::Token![,] = input.parse()?;
+            if input.is_empty() {
+                break;
+            }
+            let mode: syn::Ident = input.parse()?;
+            match mode.to_string().as_str() {
+                "DekuRead" => read = true,
+                "DekuWrite" => write = true,
+                other => {
+                    return Err(syn::Error::new(
+                        mode.span(),
+                        format!("unknown deku_derive proxy argument `{other}`"),
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            target,
+            read,
+            write,
+        })
+    }
+}
+
+/// Internal derive macro used by `deku_derive` to evaluate `cfg` and `cfg_attr`
+/// attributes before generating `DekuRead` / `DekuWrite` implementations.
+#[doc(hidden)]
+#[proc_macro_derive(__DekuDeriveProxy, attributes(deku, __deku_derive_proxy))]
+pub fn proc_deku_derive_proxy(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let mut input = syn::parse_macro_input!(input as syn::DeriveInput);
+    let mut proxy_args: Option<ProxyDeriveArgs> = None;
+    let mut parse_err: Option<syn::Error> = None;
+
+    input.attrs.retain(|attr| {
+        if attr.path().is_ident("__deku_derive_proxy") {
+            match attr.parse_args::<ProxyDeriveArgs>() {
+                Ok(parsed) => proxy_args = Some(parsed),
+                Err(err) => parse_err = Some(err),
+            }
+            false
+        } else {
+            true
+        }
+    });
+
+    if let Some(err) = parse_err {
+        return err.to_compile_error().into();
+    }
+    let Some(proxy_args) = proxy_args else {
+        return cerror(
+            input.ident.span(),
+            "missing internal `__deku_derive_proxy` attribute",
+        )
+        .into();
+    };
+
+    input.ident = proxy_args.target;
+
+    let data = match DekuData::from_input(input.into_token_stream()) {
+        Ok(data) => data,
+        Err(err) => return err.into(),
+    };
+
+    let read_impl = if proxy_args.read {
+        data.emit_reader()
+    } else {
+        TokenStream::new()
+    };
+
+    let write_impl = if proxy_args.write {
+        data.emit_writer()
+    } else {
+        TokenStream::new()
+    };
+
+    quote!(
+        #read_impl
+
+        #write_impl
+    )
+    .into()
+}
+
 fn is_temp(field: &syn::Field) -> bool {
     DekuFieldReceiver::from_field(field)
         .map(|attrs| attrs.temp)
@@ -1660,8 +2063,37 @@ pub fn deku_derive(
         }
     };
 
+    let mut input = syn::parse_macro_input!(item as syn::DeriveInput);
+
+    if needs_cfg_proxy(&input) {
+        let shadow_impl = build_shadow_item(&input, &args);
+
+        match &mut input.data {
+            syn::Data::Struct(input_struct) => {
+                remove_temp_fields_cfg(&mut input_struct.fields);
+                strip_deku_field_attrs(&mut input_struct.fields);
+            }
+            syn::Data::Enum(input_enum) => {
+                for variant in input_enum.variants.iter_mut() {
+                    remove_temp_fields_cfg(&mut variant.fields);
+                    strip_deku_from_attrs(&mut variant.attrs);
+                    strip_deku_field_attrs(&mut variant.fields);
+                }
+            }
+            syn::Data::Union(_) => unreachable!(),
+        }
+        strip_deku_from_attrs(&mut input.attrs);
+
+        return quote!(
+            #shadow_impl
+
+            #input
+        )
+        .into();
+    }
+
     // Parse item
-    let data = match DekuData::from_input(item.clone().into()) {
+    let data = match DekuData::from_input(input.to_token_stream()) {
         Ok(data) => data,
         Err(err) => return err.into(),
     };
@@ -1674,8 +2106,6 @@ pub fn deku_derive(
     };
 
     // Remove the temp fields
-    let mut input = syn::parse_macro_input!(item as syn::DeriveInput);
-
     match &mut input.data {
         syn::Data::Struct(input_struct) => remove_temp_fields(&mut input_struct.fields),
         syn::Data::Enum(input_enum) => {
@@ -1962,5 +2392,78 @@ mod tests {
     fn test_optional_replacement_mappers_preserve_none() {
         assert_eq!(map_option_litstr(None).unwrap(), None);
         assert!(map_litstr_as_tokenstream(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_needs_cfg_proxy_detection() {
+        let plain = parse_str::<syn::DeriveInput>(
+            r#"#[deku(endian = "big")] struct Plain { #[deku(temp)] a: u8, b: u8 }"#,
+        )
+        .unwrap();
+        assert!(!needs_cfg_proxy(&plain));
+
+        let non_deku_cfg = parse_str::<syn::DeriveInput>(
+            r#"#[cfg_attr(feature = "serde", derive(Serialize))] struct Plain { a: u8 }"#,
+        )
+        .unwrap();
+        assert!(!needs_cfg_proxy(&non_deku_cfg));
+
+        let top_cfg_deku = parse_str::<syn::DeriveInput>(
+            r#"#[cfg_attr(feature = "deku", deku(endian = "big"))] struct Foo { a: u8 }"#,
+        )
+        .unwrap();
+        assert!(needs_cfg_proxy(&top_cfg_deku));
+
+        let field_cfg_deku = parse_str::<syn::DeriveInput>(
+            r#"struct Foo { #[cfg_attr(feature = "deku", deku(temp))] a: u8, b: u8 }"#,
+        )
+        .unwrap();
+        assert!(needs_cfg_proxy(&field_cfg_deku));
+
+        let enum_cfg_repr = parse_str::<syn::DeriveInput>(
+            r#"#[cfg_attr(feature = "deku", repr(u8))] enum Foo { A = 1 }"#,
+        )
+        .unwrap();
+        assert!(needs_cfg_proxy(&enum_cfg_repr));
+    }
+
+    #[test]
+    fn test_strip_deku_from_attrs_preserves_other_cfg_attr_items() {
+        let mut parsed = parse_str::<syn::DeriveInput>(
+            r#"
+            #[cfg_attr(feature = "deku", derive(Debug), deku(endian = "big"))]
+            #[cfg_attr(feature = "deku", deku(magic = b"AB"))]
+            #[derive(Clone)]
+            struct Foo {
+                #[cfg_attr(feature = "deku", deku(temp))]
+                len: u8,
+            }
+            "#,
+        )
+        .unwrap();
+
+        strip_deku_from_attrs(&mut parsed.attrs);
+        let rendered: Vec<String> = parsed
+            .attrs
+            .iter()
+            .map(|a| a.to_token_stream().to_string())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                r#"# [cfg_attr (feature = "deku" , derive (Debug))]"#,
+                r#"# [derive (Clone)]"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_proxy_derive_args_parsing() {
+        let parsed = syn::parse_str::<ProxyDeriveArgs>("Baz, DekuRead, DekuWrite").unwrap();
+        assert_eq!(parsed.target, "Baz");
+        assert!(parsed.read);
+        assert!(parsed.write);
+
+        assert!(syn::parse_str::<ProxyDeriveArgs>("Baz, Unknown").is_err());
     }
 }

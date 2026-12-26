@@ -289,12 +289,8 @@ mod tests {
             writer
                 .inner
                 .into_inner()
-                .as_slice()
                 .chunks(core::mem::size_of::<u16>())
-                .all(|v| expected
-                    .as_slice()
-                    .chunks(core::mem::size_of::<u16>())
-                    .any(|u| v == u))
+                .all(|v| expected.chunks(core::mem::size_of::<u16>()).any(|u| v == u))
         );
     }
 
@@ -355,10 +351,8 @@ mod tests {
             writer
                 .inner
                 .into_inner()
-                .as_slice()
                 .chunks(core::mem::size_of::<u16>())
                 .all(|v| expected_write
-                    .as_slice()
                     .chunks(core::mem::size_of::<u16>())
                     .any(|u| u == v))
         );

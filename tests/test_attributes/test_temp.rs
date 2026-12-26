@@ -276,6 +276,106 @@ fn test_temp_value_assert_checked_on_write() {
 
 #[test]
 #[cfg(feature = "alloc")]
+fn test_temp_value_skipped_on_write() {
+    #[deku_derive(DekuWrite)]
+    struct TestStruct {
+        #[deku(temp, skip, temp_value = "data[0]")]
+        first: u8,
+        #[deku(temp, skip(write), temp_value = "data[1]")]
+        second: u8,
+        data: Vec<u8>,
+    }
+
+    assert!(TestStruct { data: vec![] }.to_bytes().unwrap().is_empty());
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_value_guard_on_earlier_field() {
+    #[deku_derive(DekuRead, DekuWrite)]
+    struct TestStruct {
+        #[deku(assert = "*divisor != 0")]
+        divisor: u8,
+        #[deku(temp, temp_value = "10 / *divisor", assert = "*quotient <= 5")]
+        quotient: u8,
+    }
+
+    let ret_read = TestStruct::try_from([0, 0].as_slice());
+    assert!(matches!(ret_read, Err(DekuError::Assertion(_))));
+    let ret_write = TestStruct { divisor: 0 }.to_bytes();
+    assert!(matches!(ret_write, Err(DekuError::Assertion(_))));
+    assert_eq!(TestStruct { divisor: 2 }.to_bytes().unwrap(), vec![2, 5]);
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_value_before_independent_assert() {
+    fn quotient(divisor: u8) -> Result<u8, DekuError> {
+        10u8.checked_div(divisor)
+            .ok_or_else(|| DekuError::InvalidParam("zero divisor".into()))
+    }
+
+    #[deku_derive(DekuWrite)]
+    struct TestStruct {
+        divisor: u8,
+        #[deku(temp, temp_value = "quotient(*divisor)?", assert = "*divisor > 1")]
+        result: u8,
+    }
+
+    let ret_write = TestStruct { divisor: 0 }.to_bytes();
+    assert!(matches!(ret_write, Err(DekuError::InvalidParam(_))));
+    let ret_write = TestStruct { divisor: 1 }.to_bytes();
+    assert!(matches!(ret_write, Err(DekuError::Assertion(_))));
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_skipped_temp_assert_and_later_use() {
+    #[deku_derive(DekuWrite)]
+    struct TestStruct {
+        #[deku(temp, skip, temp_value = "*data", assert = "(1..=3).contains(size)")]
+        size: u8,
+        #[deku(assert = "*data == *size")]
+        data: u8,
+    }
+
+    assert_eq!(TestStruct { data: 2 }.to_bytes().unwrap(), vec![2]);
+    let ret_write = TestStruct { data: 4 }.to_bytes();
+    assert!(matches!(ret_write, Err(DekuError::Assertion(_))));
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_value_skipped_with_assertion() {
+    #[deku_derive(DekuWrite)]
+    struct TestStruct {
+        #[deku(temp, skip(write), temp_value = "*data", assert_eq = "1")]
+        size: u8,
+        #[deku(assert_eq = "*size")]
+        data: u8,
+    }
+
+    assert_eq!(TestStruct { data: 1 }.to_bytes().unwrap(), vec![1]);
+    let ret_write = TestStruct { data: 2 }.to_bytes();
+    assert!(matches!(ret_write, Err(DekuError::Assertion(_))));
+}
+
+#[test]
+#[cfg(feature = "alloc")]
+fn test_temp_value_assert_eq_checked_on_write() {
+    #[deku_derive(DekuWrite)]
+    struct TestStruct {
+        #[deku(temp, temp_value = "data.len() as u8", assert_eq = "2")]
+        size: u8,
+        data: Vec<u8>,
+    }
+
+    let ret_write = TestStruct { data: vec![0] }.to_bytes();
+    assert!(matches!(ret_write, Err(DekuError::Assertion(_))));
+}
+
+#[test]
+#[cfg(feature = "alloc")]
 fn test_temp_assert_eq_without_temp_value() {
     #[deku_derive(DekuRead, DekuWrite)]
     #[derive(PartialEq, Debug)]

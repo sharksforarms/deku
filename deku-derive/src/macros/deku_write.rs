@@ -969,7 +969,7 @@ fn emit_field_write(
         quote! {}
     };
 
-    let temp_decl = if f.temp {
+    let mut temp_decl = if f.temp {
         if let Some(temp_value) = &f.temp_value {
             let field_type = &f.ty;
             let internal_field_ident = gen_internal_field_ident(&field_ident);
@@ -998,6 +998,9 @@ fn emit_field_write(
         }
         (Some(crate::SkipMode::All), None) | (Some(crate::SkipMode::Write), None) => {
             // #[deku(skip)] or #[deku(skip(write))] ==> `skip` writing
+            if field_assert.is_none() && field_assert_eq.is_none() {
+                temp_decl = None;
+            }
             quote! {
                 #skipping_log
                 // skipping, no write

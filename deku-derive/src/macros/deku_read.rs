@@ -814,7 +814,8 @@ fn emit_bit_run_read(
                 if __deku_reader.leftover.is_none() {
                     let mut __deku_run_bytes = [0u8; 8];
                     __deku_reader.read_bytes_const_into::<#bytes>(
-                        (&mut __deku_run_bytes[#skip..]).try_into().expect("a run of whole bytes"),
+                        ::core::convert::TryInto::try_into(&mut __deku_run_bytes[#skip..])
+                            .expect("a run of whole bytes"),
                         ::#crate_::ctx::Order::Msb0,
                     )?;
                     u64::from_be_bytes(__deku_run_bytes)

@@ -1792,6 +1792,8 @@ mod tests {
 
 #[cfg(test)]
 mod byte_run_tests {
+    use rstest::rstest;
+
     use super::*;
 
     /// Every byte run the planner forms over a struct, by its start and the
@@ -1822,6 +1824,58 @@ mod byte_run_tests {
     fn a_lone_integer_is_not_a_run() {
         let src = r#"#[deku(endian = "big")] struct Test { a: u32, b: [u8; 4], c: u16 }"#;
         assert_eq!(plan(src), vec![]);
+    }
+
+    #[rstest]
+    #[case::assert("assert = \"true\"")]
+    #[case::assert_eq("assert_eq = \"0\"")]
+    #[case::reader("reader = \"read_it()\"")]
+    #[case::writer("writer = \"write_it()\"")]
+    #[case::map("map = \"|v: u16| -> Result<_, DekuError> { Ok(v) }\"")]
+    #[case::ctx("ctx = \"order\"")]
+    #[case::skip("skip")]
+    #[case::cond("cond = \"true\"")]
+    #[case::temp("temp")]
+    #[case::bytes("bytes = 2")]
+    #[case::pad_bytes_before("pad_bytes_before = \"1\"")]
+    #[case::pad_bytes_after("pad_bytes_after = \"1\"")]
+    #[case::seek_rewind("seek_rewind")]
+    #[case::seek_from_current("seek_from_current = \"1\"")]
+    #[case::seek_from_end("seek_from_end = \"0\"")]
+    #[case::seek_from_start("seek_from_start = \"0\"")]
+    #[case::magic("magic = b\"\\x01\"")]
+    fn a_disqualifying_attribute_splits_byte_runs(#[case] attr: &str) {
+        assert_splits_byte_runs(attr);
+    }
+
+    #[cfg(feature = "bits")]
+    #[rstest]
+    #[case::bits("bits = 16")]
+    #[case::pad_bits_before("pad_bits_before = \"1\"")]
+    #[case::pad_bits_after("pad_bits_after = \"1\"")]
+    fn a_bit_attribute_splits_byte_runs(#[case] attr: &str) {
+        assert_splits_byte_runs(attr);
+    }
+
+    fn assert_splits_byte_runs(attr: &str) {
+        let src = format!(
+            r#"struct Test {{
+                a: u16, b: u16,
+                #[deku({attr})] c: u16,
+                d: u16, e: u16,
+            }}"#
+        );
+        assert_eq!(plan(&src), vec![(0, vec![2, 2]), (3, vec![2, 2])]);
+    }
+
+    #[test]
+    fn update_does_not_split_a_byte_run() {
+        let src = r#"struct Test {
+            a: u16,
+            #[deku(update = "1u16")] b: u16,
+            c: u16,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![2, 2, 2])]);
     }
 
     #[test]

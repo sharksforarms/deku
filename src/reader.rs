@@ -1018,6 +1018,45 @@ mod tests {
 
     #[test]
     #[cfg(feature = "bits")]
+    fn wide_reads_consume_lookahead_and_preserve_trailing_bits() {
+        let mut reader = Reader::new(Cursor::new(hex!("fedcba9876543210")));
+        assert!(!reader.try_end().unwrap());
+        assert_eq!(
+            reader.read_bits_uint_msb0(57).unwrap(),
+            0xfedc_ba98_7654_3210u64 >> 7
+        );
+        assert_eq!(reader.read_bits_uint_msb0(7).unwrap(), 0x10);
+        assert_eq!(reader.bits_read, 64);
+
+        let mut reader = Reader::new(Cursor::new(hex!("0123456789abcdefab")));
+        assert_eq!(reader.read_bits_uint_msb0(4).unwrap(), 0);
+        assert_eq!(
+            reader.read_bits_uint_msb0_const::<64>().unwrap(),
+            0x1234_5678_9abc_defa
+        );
+        assert_eq!(reader.read_bits_uint_msb0(4).unwrap(), 0xb);
+        assert_eq!(reader.bits_read, 72);
+    }
+
+    #[test]
+    #[cfg(feature = "bits")]
+    fn wide_reads_distinguish_short_input_from_io_errors() {
+        let mut reader = Reader::new(Cursor::new([0; 7]));
+        assert_eq!(
+            reader.read_bits_uint_msb0(57),
+            Err(DekuError::Incomplete(NeedSize::new(57)))
+        );
+        let mut reader = Reader::new(ErrorReader {
+            kind: ErrorKind::Other,
+        });
+        assert_eq!(
+            reader.read_bits_uint_msb0_const::<64>(),
+            Err(DekuError::Io(ErrorKind::Other))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "bits")]
     fn bit_reads_propagate_arbitrary_io_errors() {
         for order in [Order::Msb0, Order::Lsb0] {
             let mut reader = Reader::new(ErrorReader {

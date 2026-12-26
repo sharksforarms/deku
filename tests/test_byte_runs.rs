@@ -202,11 +202,12 @@ fn a_field_of_another_byte_order_splits_the_run() {
 #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
 #[deku(endian = "big")]
 struct Unaligned {
-    #[deku(bits = 4)]
+    // Keep both nibbles out of bit runs so the byte run starts four bits in.
+    #[deku(bits = 4, assert = "true")]
     flags: u8,
     first: u16,
     second: u8,
-    #[deku(bits = 4)]
+    #[deku(bits = 4, assert = "true")]
     tail: u8,
 }
 

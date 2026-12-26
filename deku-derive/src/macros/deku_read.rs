@@ -19,7 +19,7 @@ use crate::{DekuData, DekuDataEnum, DekuDataStruct, FieldData, Id, from_token};
 
 #[cfg(feature = "bits")]
 use super::{BitRunField, batch_condition, bit_field_bound, is_bool, needs_fallback, sum_bits};
-use super::{gen_internal_field_ident, gen_type_from_ctx_id};
+use super::{ReadRun, gen_internal_field_ident, gen_type_from_ctx_id};
 
 pub(crate) fn emit_deku_read(input: &DekuData) -> Result<TokenStream, syn::Error> {
     match &input.data {
@@ -560,52 +560,28 @@ fn emit_field_reads(
     let mut field_reads = Vec::with_capacity(fields.len());
     let mut field_idents = Vec::with_capacity(fields.len());
 
-    let mut use_id = use_id;
-
-    #[cfg(feature = "bits")]
-    let runs = super::plan_bit_runs(input, fields, use_id);
-    #[cfg(feature = "bits")]
-    let taken = |i: usize| runs.get(&i).map(Vec::len);
-    #[cfg(not(feature = "bits"))]
-    let taken = |_: usize| None;
-    let byte_runs = super::plan_byte_runs(input, fields, use_id, &taken);
-
+    let runs = super::plan_read_runs(input, fields, use_id);
     let mut i = 0;
     while i < fields.len() {
-        #[cfg(feature = "bits")]
         if let Some(run) = runs.get(&i) {
-            let (idents, read) = emit_bit_run_read(input, fields, i, run, ident)?;
-            for field_ident in idents {
-                field_idents.push(FieldIdent {
-                    field_ident,
-                    is_temp: false,
-                });
-            }
+            let (idents, read) = match run {
+                #[cfg(feature = "bits")]
+                ReadRun::Bits(run) => emit_bit_run_read(input, fields, i, run, ident)?,
+                ReadRun::Bytes(run) => emit_byte_run_read(fields, i, run, ident)?,
+            };
+            i += idents.len();
+            field_idents.extend(idents.into_iter().map(|field_ident| FieldIdent {
+                field_ident,
+                is_temp: false,
+            }));
             field_reads.push(read);
-            i += run.len();
-            use_id = false;
-            continue;
-        }
-
-        if let Some(run) = byte_runs.get(&i) {
-            let (idents, read) = emit_byte_run_read(fields, i, run, ident)?;
-            for field_ident in idents {
-                field_idents.push(FieldIdent {
-                    field_ident,
-                    is_temp: false,
-                });
-            }
-            field_reads.push(read);
-            i += run.fields.len();
-            use_id = false;
             continue;
         }
 
         let f = fields.fields[i];
         #[cfg(feature = "bits")]
         field_reads.push(bit_field_bound(f));
-        let (field_ident, field_read) = emit_field_read(input, i, f, ident, use_id)?;
-        use_id = false;
+        let (field_ident, field_read) = emit_field_read(input, i, f, ident, use_id && i == 0)?;
         field_idents.push(FieldIdent {
             field_ident,
             is_temp: f.temp,
@@ -673,7 +649,6 @@ fn emit_byte_run_read(
     ident: &TokenStream,
 ) -> Result<(Vec<TokenStream>, TokenStream), syn::Error> {
     let crate_ = super::get_crate_name();
-    let total: usize = run.fields.iter().map(|f| f.bytes).sum();
     let buffer = quote::format_ident!("__deku_byte_run_{}", start);
     let endian = quote::format_ident!("__deku_byte_run_endian_{}", start);
     let endian_value = match &run.endian {
@@ -682,14 +657,15 @@ fn emit_byte_run_read(
     };
     let ident = ident.to_string();
 
-    let mut idents = Vec::with_capacity(run.fields.len());
+    let mut idents = Vec::with_capacity(run.widths.len());
     let mut extracts = TokenStream::new();
     let mut at = 0usize;
-    for (offset, field) in run.fields.iter().enumerate() {
+    for (offset, &bytes) in run.widths.iter().enumerate() {
         let f = fields.fields[start + offset];
         let field_ident = f.get_ident(start + offset, true);
         let internal = gen_internal_field_ident(&field_ident);
-        let (ty, bytes, end) = (&field.ty, field.bytes, at + field.bytes);
+        let ty = &f.ty;
+        let end = at + bytes;
         let trace_field_log = if cfg!(feature = "logging") {
             let field_ident_str = field_ident.to_string();
             quote! { ::#crate_::log::trace!("Reading: {}.{}", #ident, #field_ident_str); }
@@ -713,6 +689,7 @@ fn emit_byte_run_read(
         at = end;
     }
 
+    let total = at;
     let read = quote! {
         let #endian: ::#crate_::ctx::Endian = #endian_value;
         let mut #buffer = [0u8; #total];

@@ -828,17 +828,17 @@ pub(crate) fn plan_bit_runs(
     runs
 }
 
-/// One field of a run of adjacent whole-byte integers.
-pub(crate) struct ByteRunField {
-    pub(crate) bytes: usize,
-    pub(crate) ty: syn::Type,
+pub(crate) enum ReadRun {
+    #[cfg(feature = "bits")]
+    Bits(BitRun),
+    Bytes(ByteRun),
 }
 
 /// A run of adjacent whole-byte integers that one byte read can serve, and
 /// the `endian` they share, which is the target's where it is `None`.
 pub(crate) struct ByteRun {
     pub(crate) endian: Option<syn::LitStr>,
-    pub(crate) fields: Vec<ByteRunField>,
+    pub(crate) widths: Vec<usize>,
 }
 
 /// The most bytes one byte run reads. It bounds the buffer on the stack.
@@ -868,7 +868,7 @@ fn integer_bytes(ty: &syn::Type) -> Option<usize> {
 fn byte_run_field<'a>(
     input: &'a DekuData,
     f: &'a FieldData,
-) -> Option<(ByteRunField, Option<&'a syn::LitStr>)> {
+) -> Option<(usize, Option<&'a syn::LitStr>)> {
     // The attributes a byte array excuses are the ones a byte run excuses:
     // `endian`, `bit_order` and `update`. A `bits` or `bytes` width is a
     // different read.
@@ -885,37 +885,27 @@ fn byte_run_field<'a>(
     }
     let bytes = integer_bytes(&f.ty)?;
     let endian = f.endian.as_ref().or(input.endian.as_ref());
-    Some((
-        ByteRunField {
-            bytes,
-            ty: f.ty.clone(),
-        },
-        endian,
-    ))
+    Some((bytes, endian))
 }
 
-/// Groups adjacent fields that a byte run can serve, keyed by the index the
-/// run starts at. The fields of a run share one `endian`, so one value of
-/// [`Endian`](deku::ctx::Endian) reads them all.
-///
-/// A run must hold at least two fields to save a read. The indexes in
-/// `taken` are bit runs already, which come first.
-pub(crate) fn plan_byte_runs(
+/// Plan bit runs first, then fill the gaps with runs of whole-byte integers.
+pub(crate) fn plan_read_runs(
     input: &DekuData,
     fields: &Fields<&FieldData>,
     use_id: bool,
-    taken: &dyn Fn(usize) -> Option<usize>,
-) -> std::collections::HashMap<usize, ByteRun> {
+) -> std::collections::HashMap<usize, ReadRun> {
     let mut runs = std::collections::HashMap::new();
-    let mut i = 0;
+    #[cfg(feature = "bits")]
+    for (start, run) in plan_bit_runs(input, fields, use_id) {
+        runs.insert(start, ReadRun::Bits(run));
+    }
+
+    // Skip the enum id storage field when its value has already been read.
+    let mut i = usize::from(use_id);
     while i < fields.len() {
-        // The first field can be the enum id storage, which is not a read at all.
-        if i == 0 && use_id {
-            i = 1;
-            continue;
-        }
-        if let Some(len) = taken(i) {
-            i += len;
+        #[cfg(feature = "bits")]
+        if let Some(ReadRun::Bits(run)) = runs.get(&i) {
+            i += run.len();
             continue;
         }
         let Some((first, endian)) = byte_run_field(input, fields.fields[i]) else {
@@ -923,35 +913,32 @@ pub(crate) fn plan_byte_runs(
             continue;
         };
         let endian_value = endian.map(syn::LitStr::value);
-        let mut total = first.bytes;
-        let mut run = vec![first];
+        let mut total = first;
+        let mut widths = vec![first];
         let mut j = i + 1;
-        while j < fields.len() && taken(j).is_none() {
-            let Some((field, field_endian)) = byte_run_field(input, fields.fields[j]) else {
+        while j < fields.len() && !runs.contains_key(&j) {
+            let Some((bytes, field_endian)) = byte_run_field(input, fields.fields[j]) else {
                 break;
             };
             if field_endian.map(syn::LitStr::value) != endian_value
-                || total + field.bytes > BYTE_RUN_MAX_BYTES
+                || total + bytes > BYTE_RUN_MAX_BYTES
             {
                 break;
             }
-            total += field.bytes;
-            run.push(field);
+            total += bytes;
+            widths.push(bytes);
             j += 1;
         }
-        if run.len() >= 2 {
-            let len = run.len();
+        if widths.len() >= 2 {
             runs.insert(
                 i,
-                ByteRun {
+                ReadRun::Bytes(ByteRun {
                     endian: endian.cloned(),
-                    fields: run,
-                },
+                    widths,
+                }),
             );
-            i += len;
-        } else {
-            i += 1;
         }
+        i = j;
     }
     runs
 }
@@ -1805,10 +1792,14 @@ mod byte_run_tests {
             .as_ref()
             .take_struct()
             .expect("test input should be a struct");
-        let mut runs: Vec<(usize, Vec<usize>)> = plan_byte_runs(&data, &fields, false, &|_| None)
-            .into_iter()
-            .map(|(start, run)| (start, run.fields.iter().map(|f| f.bytes).collect()))
-            .collect();
+        let mut runs = Vec::new();
+        for (start, run) in plan_read_runs(&data, &fields, false) {
+            match run {
+                ReadRun::Bytes(run) => runs.push((start, run.widths)),
+                #[cfg(feature = "bits")]
+                ReadRun::Bits(_) => {}
+            }
+        }
         runs.sort();
         runs
     }
@@ -1925,15 +1916,15 @@ mod byte_run_tests {
         assert_eq!(plan(src), vec![]);
     }
 
+    #[cfg(feature = "bits")]
     #[test]
     fn fields_a_bit_run_takes_are_left_to_it() {
-        let src = r#"#[deku(endian = "big")] struct Test { a: u16, b: u16, c: u16, d: u16 }"#;
-        let data = DekuData::from_input(src.parse().unwrap()).expect("input should parse");
-        let fields = data.data.as_ref().take_struct().expect("a struct");
-        let taken = |i: usize| (i == 0).then_some(2);
-        let runs = plan_byte_runs(&data, &fields, false, &taken);
-        let starts: Vec<usize> = runs.keys().copied().collect();
-        assert_eq!(starts, vec![2]);
+        let src = r#"#[deku(endian = "big")] struct Test {
+            a: i16, b: i16,
+            c: u16, #[deku(bits = 4)] d: u8,
+            e: i16, f: i16,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![2, 2]), (4, vec![2, 2])]);
     }
 }
 

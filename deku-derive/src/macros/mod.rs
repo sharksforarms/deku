@@ -692,6 +692,11 @@ pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> 
     // write do.
     let pad_before = literal_padding(f.pad_bits_before.as_ref())?;
     let pad_after = literal_padding(f.pad_bits_after.as_ref())?;
+    // `skip_bits` seeks past whole bytes, which can succeed past the end of the
+    // input, and fails on a stream that cannot seek. A run would read them.
+    if pad_before >= 8 || pad_after >= 8 {
+        return None;
+    }
 
     // The width lives on the trait. `FieldData::validate` rejects a `bits`
     // alongside it. Its padding keeps it out of a run.
@@ -1263,6 +1268,25 @@ mod tests {
         let runs = plan_bit_runs(&data, &fields, false);
         let spans: Vec<Option<usize>> = runs[&0].iter().map(BitRunField::lit_span).collect();
         assert_eq!(spans, vec![Some(8), Some(6), Some(2)]);
+    }
+
+    #[rstest]
+    #[case::under_a_byte_before("pad_bits_before = \"7\"", vec![(0, vec![4, 4, 4])])]
+    #[case::under_a_byte_after("pad_bits_after = \"7\"", vec![(0, vec![4, 4, 4])])]
+    #[case::a_byte_before("pad_bits_before = \"8\"", vec![(0, vec![4, 4])])]
+    #[case::a_byte_after("pad_bits_after = \"8\"", vec![(0, vec![4, 4])])]
+    fn a_byte_of_padding_keeps_its_field_out(
+        #[case] padding: &str,
+        #[case] expected: Vec<(usize, Vec<usize>)>,
+    ) {
+        let src = format!(
+            r#"#[deku(endian = "big")] struct Test {{
+                #[deku(bits = 4)] a: u8,
+                #[deku(bits = 4)] b: u8,
+                #[deku(bits = 4, {padding})] c: u8,
+            }}"#
+        );
+        assert_eq!(plan(&src), expected);
     }
 
     #[test]

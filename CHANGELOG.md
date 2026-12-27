@@ -21,7 +21,8 @@
 - `skip_bits` skips the bits short of a byte, as `pad_bits_before` makes,
   without a `BitSlice` copy in `Msb0`
 - A bit field with a literal `pad_bits_before` or `pad_bits_after` joins a run
-  of adjacent bit fields, which reads the padding with it
+  of adjacent bit fields, which reads the padding with it. Padding of 8
+  bits or more keeps its field out of a run
 - A bit read of at most 56 bits shifts a `u64` rather than a `u128`, and an
   enum id of a literal `bits`, big-endian, is read with a width known at
   compile time

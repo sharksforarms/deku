@@ -6,6 +6,9 @@
 #[path = "test_common/requests.rs"]
 pub mod requests;
 
+use deku::no_std_io::Cursor;
+#[cfg(feature = "std")]
+use deku::noseek::NoSeek;
 use deku::prelude::*;
 
 macro_rules! padded {
@@ -76,6 +79,37 @@ fn short_input_is_incomplete() {
             matches!(batched, Err(DekuError::Incomplete(_))),
             "{len} bytes: {batched:?}"
         );
+    }
+}
+
+#[test]
+fn a_byte_of_padding_reads_as_outside_a_run() {
+    macro_rules! trailing {
+        ($name:ident, $($extra:tt)*) => {
+            #[derive(Debug, PartialEq, DekuRead)]
+            #[deku(endian = "big")]
+            struct $name {
+                #[deku(bits = 4 $($extra)*)]
+                first: u8,
+                #[deku(bits = 4, pad_bits_after = "8" $($extra)*)]
+                second: u8,
+            }
+        };
+    }
+    trailing!(Trailing,);
+    trailing!(TrailingUnbatched, , assert = "true");
+
+    let (_, batched) = Trailing::from_reader((&mut Cursor::new([0x12]), 0)).unwrap();
+    let (_, plain) = TrailingUnbatched::from_reader((&mut Cursor::new([0x12]), 0)).unwrap();
+    assert_eq!((batched.first, batched.second), (plain.first, plain.second));
+
+    // `NoSeek` panics on a seek without `std`.
+    #[cfg(feature = "std")]
+    {
+        let unseekable = || NoSeek::new([0x12, 0].as_slice());
+        let batched = Trailing::from_reader((&mut unseekable(), 0)).unwrap_err();
+        let plain = TrailingUnbatched::from_reader((&mut unseekable(), 0)).unwrap_err();
+        assert_eq!(batched, plain);
     }
 }
 

@@ -885,6 +885,12 @@ fn byte_run_field<'a>(
     }
     let bytes = integer_bytes(&f.ty)?;
     let endian = f.endian.as_ref().or(input.endian.as_ref());
+    // A run evaluates `endian` one time, but each field's own read evaluates it
+    // again. A call or a block can give a different value each time. A path
+    // cannot, and `little`, `big` and a `ctx` parameter all parse as one.
+    if endian.is_some_and(|endian| endian.parse::<syn::Path>().is_err()) {
+        return None;
+    }
     Some((bytes, endian))
 }
 
@@ -1892,6 +1898,22 @@ mod byte_run_tests {
             #[deku(endian = "little")] d: u16,
         }"#;
         assert_eq!(plan(src), vec![(0, vec![2, 2]), (2, vec![2, 2])]);
+    }
+
+    #[rstest]
+    #[case::ctx_parameter("endian")]
+    #[case::constant("Self::ENDIAN")]
+    fn an_endian_path_batches(#[case] endian: &str) {
+        let src = format!(r#"#[deku(endian = "{endian}")] struct Test {{ a: u16, b: u16 }}"#);
+        assert_eq!(plan(&src), vec![(0, vec![2, 2])]);
+    }
+
+    #[rstest]
+    #[case::call("next_endian()")]
+    #[case::reads_a_field("if *a == 0 { Endian::Big } else { Endian::Little }")]
+    fn an_endian_expression_is_no_byte_run(#[case] endian: &str) {
+        let src = format!(r#"#[deku(endian = "{endian}")] struct Test {{ a: u16, b: u16 }}"#);
+        assert_eq!(plan(&src), vec![]);
     }
 
     #[test]

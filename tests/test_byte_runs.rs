@@ -8,6 +8,8 @@
 #[path = "test_common/requests.rs"]
 pub mod requests;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use deku::ctx::Endian;
 use deku::prelude::*;
 
@@ -203,6 +205,34 @@ fn a_field_of_another_byte_order_splits_the_run() {
             second: 2,
             third: 3,
             fourth: 4
+        }
+    );
+}
+
+#[test]
+fn an_endian_expression_is_evaluated_for_each_field() {
+    fn next_endian() -> Endian {
+        static LITTLE: AtomicBool = AtomicBool::new(false);
+        if LITTLE.fetch_xor(true, Ordering::Relaxed) {
+            Endian::Little
+        } else {
+            Endian::Big
+        }
+    }
+
+    #[derive(Debug, PartialEq, DekuRead)]
+    #[deku(endian = "next_endian()")]
+    struct Pair {
+        first: u16,
+        second: u16,
+    }
+
+    let (_, pair) = Pair::from_bytes((&[0x12, 0x34, 0x56, 0x78], 0)).unwrap();
+    assert_eq!(
+        pair,
+        Pair {
+            first: 0x1234,
+            second: 0x7856
         }
     );
 }

@@ -3,10 +3,14 @@
 //! `seek_from_current = "0"` keeps a field out of every run.
 #![cfg(all(feature = "alloc", feature = "bits", not(miri)))]
 
+use core::borrow::Borrow;
+
 use bolero::{ValueGenerator, check, produce};
 use deku::bitvec::{BitVec, Msb0};
 use deku::ctx::{BitSize, Endian, Order};
 use deku::no_std_io::Cursor;
+#[cfg(feature = "std")]
+use deku::noseek::NoSeek;
 use deku::prelude::*;
 
 /// Declares a struct with the fast reads and its twin without them, and a
@@ -71,6 +75,17 @@ where
         return text(&value);
     }
     text(&(value, reader.bits_read))
+}
+
+/// The value read from a stream that cannot seek, and the bits read.
+///
+/// It needs `std`, because `NoSeek` panics on a seek without it.
+#[cfg(feature = "std")]
+fn read_unseekable<T>(data: &[u8]) -> String
+where
+    T: for<'a> DekuContainerRead<'a> + core::fmt::Debug,
+{
+    text(&T::from_reader((&mut NoSeek::new(data), 0)))
 }
 
 /// The bytes written after `offset` zero bits, and the bits written.
@@ -176,6 +191,11 @@ macro_rules! assert_twins {
             from_bytes::<$fast>(&data, offset),
             from_bytes::<$slow>(&data, offset),
         );
+        #[cfg(feature = "std")]
+        $same_read(
+            read_unseekable::<$fast>(&data),
+            read_unseekable::<$slow>(&data),
+        );
         let fast = <$fast>::new(tuple.clone());
         let slow = <$slow>::new(tuple);
         assert_same_write(write_at(&fast, offset, ()), write_at(&slow, offset, ()));
@@ -266,6 +286,94 @@ twins! {
         #[deku(bit_order = "msb")] f: u16,
     }
 }
+
+// Padding of 8 bits or more is skipped with a seek, which can pass the end of
+// the input.
+twins! {
+    #[deku(endian = "big")]
+    struct WidePadFast / WidePadSlow {
+        #[deku(bits = 4)] a: u8,
+        #[deku(bits = 4, pad_bits_after = "8")] b: u8,
+        #[deku(bits = 3, pad_bits_before = "9")] c: u8,
+        #[deku(bits = 4)] d: u8,
+        #[deku(bits = 8)] e: u8,
+        #[deku(bits = 8, pad_bits_after = "16")] f: u8,
+    }
+}
+
+/// The byte order that `seed` selects. An `endian` that calls this changes
+/// after a field named `seed`, which hides the `ctx` of the same name.
+fn endian_of<T: Borrow<u8>>(seed: T) -> Endian {
+    if seed.borrow() % 2 == 0 {
+        Endian::Little
+    } else {
+        Endian::Big
+    }
+}
+
+/// As `endian_of`, for the bit order.
+fn order_of<T: Borrow<u8>>(seed: T) -> Order {
+    if seed.borrow() % 2 == 0 {
+        Order::Lsb0
+    } else {
+        Order::Msb0
+    }
+}
+
+/// Declares a struct whose `endian` depends on its first field, and its twin.
+/// As with `asserted`, the field name must be in the macro itself.
+macro_rules! endian_from_a_field {
+    ($name:ident, $bit_order:literal $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "endian_of(seed)", bit_order = $bit_order, ctx = "seed: u8", ctx_default = "0")]
+        struct $name {
+            $(#[deku($extra = "0")])*
+            seed: u8,
+            $(#[deku($extra = "0")])*
+            a: u16,
+            $(#[deku($extra = "0")])*
+            b: u32,
+            $(#[deku($extra = "0")])*
+            c: u8,
+        }
+        impl $name {
+            fn new((seed, a, b, c): (u8, u16, u32, u8)) -> Self {
+                Self { seed, a, b, c }
+            }
+        }
+    };
+}
+
+endian_from_a_field!(EndianExprFast, "msb");
+endian_from_a_field!(EndianExprSlow, "msb", seek_from_current);
+endian_from_a_field!(LsbEndianExprFast, "lsb");
+endian_from_a_field!(LsbEndianExprSlow, "lsb", seek_from_current);
+
+/// As `endian_from_a_field`, for `bit_order`.
+macro_rules! order_from_a_field {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "little", bit_order = "order_of(seed)", ctx = "seed: u8", ctx_default = "0")]
+        struct $name {
+            $(#[deku($extra = "0")])*
+            seed: u8,
+            #[deku(bits = 4 $(, $extra = "0")*)]
+            a: u8,
+            #[deku(bits = 12 $(, $extra = "0")*)]
+            b: u16,
+            $(#[deku($extra = "0")])*
+            c: u8,
+        }
+        impl $name {
+            fn new((seed, a, b, c): (u8, u8, u16, u8)) -> Self {
+                Self { seed, a, b, c }
+            }
+        }
+    };
+}
+
+order_from_a_field!(OrderExprFast);
+order_from_a_field!(OrderExprSlow, seek_from_current);
 
 /// Declares a struct whose fields carry assertions, and its twin. A macro
 /// cannot take the assertions as input: the field names in them would not
@@ -748,6 +856,73 @@ fn default_endian_byte_runs() {
         .cloned()
         .for_each(|(tuple, data, offset, len)| {
             assert_twins!(DefaultBytesFast, DefaultBytesSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn fields_beside_wide_padding() {
+    check!()
+        .with_generator((
+            produce::<(u8, u8, u8, u8, u8, u8)>(),
+            bytes(12),
+            0usize..8,
+            0usize..12,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(WidePadFast, WidePadSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn byte_runs_with_an_endian_expression() {
+    check!()
+        .with_generator((
+            produce::<(u8, u16, u32, u8)>(),
+            bytes(12),
+            0usize..8,
+            0usize..12,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(EndianExprFast, EndianExprSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn lsb0_runs_with_an_endian_expression() {
+    check!()
+        .with_generator((
+            produce::<(u8, u16, u32, u8)>(),
+            bytes(12),
+            0usize..8,
+            0usize..12,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(
+                LsbEndianExprFast,
+                LsbEndianExprSlow,
+                tuple,
+                data,
+                offset,
+                len
+            );
+        });
+}
+
+#[test]
+fn lsb0_runs_with_a_bit_order_expression() {
+    check!()
+        .with_generator((
+            produce::<(u8, u8, u16, u8)>(),
+            bytes(12),
+            0usize..8,
+            0usize..8,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(OrderExprFast, OrderExprSlow, tuple, data, offset, len);
         });
 }
 

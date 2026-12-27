@@ -1,5 +1,22 @@
 //! Property tests of the `DekuReader` and `DekuWriter` impls in `src/impls`:
 //! what a type writes, it reads back, and what it reads, it writes back.
+//!
+//! ```text
+//!      random value          random bytes          invalid input
+//!           |                     |                      |
+//!           v                     v                      v
+//!         write                 read                   read
+//!           |                     |                      |
+//!           v                     v                      v
+//!         read                  write                 an error?
+//!           |                     |
+//!           v                     v
+//!      same value?           same bytes?
+//! ```
+//!
+//! Only the integers have the middle column. Most properties also vary the bit
+//! offset and the byte order, and those of bit fields vary the width and the bit
+//! order. These types use no derive, so `test_prop_runs.rs` tests the runs.
 #![cfg(all(feature = "alloc", feature = "bits", not(miri)))]
 
 use bolero::{ValueGenerator, check, produce};

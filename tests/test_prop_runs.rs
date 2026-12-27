@@ -1,6 +1,30 @@
 //! Property tests: each type that a run, a byte run or a bulk read serves
 //! must read and write what its twin does, whose fields keep their own reads.
 //! `seek_from_current = "0"` keeps a field out of every run.
+//!
+//! ```text
+//!  random field values, input bytes, bit offset, buffer length
+//!                              |
+//!               +--------------+--------------+
+//!               v                             v
+//!          fast type                      slow twin
+//!      [a|b|c] one read             [a] [b] [c] one read
+//!      for the whole run            for each field
+//!               |                             |
+//!               +--------------+--------------+
+//!                              v
+//!      read        the input bytes
+//!      write       the random values, which often do not fit
+//!      write back  the values that the input bytes hold
+//!      round trip  the random values, where their write succeeds
+//!                              |
+//!                              v
+//!            same value, same bytes and same error?
+//! ```
+//!
+//! The twins of a `count`, a `read_all` and an enum id avoid the fast read in
+//! another way, which the macro of each describes. `text`, `assert_same_write`
+//! and `assert_same_read_but_short` give the differences that are allowed.
 #![cfg(all(feature = "alloc", feature = "bits", not(miri)))]
 
 use core::borrow::Borrow;

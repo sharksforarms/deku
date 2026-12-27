@@ -1239,7 +1239,16 @@ fn emit_field_read(
                     (::#crate_::ctx::Limit::new_until(#field_until), (#read_args))
                 )?
             }
-        } else if f.read_all && is_vec_u8(&f.ty) {
+        } else if f.read_all && is_vec_u8(&f.ty) && {
+            #[cfg(feature = "bits")]
+            {
+                f.bits.is_none()
+            }
+            #[cfg(not(feature = "bits"))]
+            {
+                true
+            }
+        } {
             quote! {
                 #type_as_deku_read::from_reader_with_ctx(__deku_reader, ::#crate_::ctx::ReadToEnd)?
             }

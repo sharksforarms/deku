@@ -77,3 +77,20 @@ fn test_485_read_all_at_end() {
         }
     );
 }
+
+#[cfg(feature = "bits")]
+#[test]
+fn test_read_all_preserves_element_bits() {
+    #[derive(Debug, DekuRead, PartialEq)]
+    struct Nibbles {
+        #[deku(read_all, bits = 4)]
+        values: Vec<u8>,
+    }
+
+    assert_eq!(
+        Nibbles::try_from([0x12, 0x34].as_slice()).unwrap(),
+        Nibbles {
+            values: vec![1, 2, 3, 4],
+        }
+    );
+}

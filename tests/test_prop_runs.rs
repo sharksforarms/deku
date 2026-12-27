@@ -19,7 +19,7 @@ macro_rules! twins {
     (
         #[deku($($top:tt)*)]
         struct $fast:ident / $slow:ident {
-            $( #[deku($($attr:tt)*)] $field:ident : $ty:ident ),* $(,)?
+            $( #[deku($($attr:tt)*)] $field:ident : $ty:tt ),* $(,)?
         }
     ) => {
         #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
@@ -108,6 +108,33 @@ where
     }
     let bits = writer.bits_written;
     text(&(result, bits, out.into_inner()))
+}
+
+/// Asserts that twins agree on the write of the values that `data` holds.
+/// Most random values do not fit their fields, so their writes fail. A value
+/// that was read fits.
+fn assert_same_write_back<F, S, C>(data: &[u8], offset: usize, ctx: C)
+where
+    F: for<'a> DekuReader<'a, C> + DekuWriter<C>,
+    S: for<'a> DekuReader<'a, C> + DekuWriter<C>,
+    C: Copy,
+{
+    let fast = value_at::<F, C>(data, offset, ctx);
+    let slow = value_at::<S, C>(data, offset, ctx);
+    if let (Some(fast), Some(slow)) = (fast, slow) {
+        assert_same_write(write_at(&fast, offset, ctx), write_at(&slow, offset, ctx));
+    }
+}
+
+/// The value that `data` holds after `offset` bits, if it reads.
+fn value_at<T, C>(data: &[u8], offset: usize, ctx: C) -> Option<T>
+where
+    T: for<'a> DekuReader<'a, C>,
+{
+    let mut cursor = Cursor::new(data);
+    let mut reader = Reader::new(&mut cursor);
+    reader.skip_bits(offset, Order::Msb0).ok()?;
+    T::from_reader_with_ctx(&mut reader, ctx).ok()
 }
 
 /// `from_bytes` at a bit offset, with what is left.
@@ -205,6 +232,7 @@ macro_rules! assert_twins {
             slow.to_bytes().map_err(|e| text(&e))
         );
         assert_eq!(to_bits(&fast), to_bits(&slow));
+        assert_same_write_back::<$fast, $slow, ()>(&data, offset, ());
         // What the fast type writes, it reads back as its twin does.
         if let (Ok(fast_bytes), Ok(slow_bytes)) = (fast.to_bytes(), slow.to_bytes()) {
             let back = <$fast>::from_bytes((&fast_bytes, 0)).map(|(_, v)| v);
@@ -298,6 +326,62 @@ twins! {
         #[deku(bits = 4)] d: u8,
         #[deku(bits = 8)] e: u8,
         #[deku(bits = 8, pad_bits_after = "16")] f: u8,
+    }
+}
+
+// The most padding that a run takes on each side of a field.
+twins! {
+    #[deku(endian = "big")]
+    struct PadFast / PadSlow {
+        #[deku(bits = 2, pad_bits_before = "7")] a: u8,
+        #[deku(bits = 4, pad_bits_after = "7")] b: u8,
+        #[deku(bits = 3, pad_bits_before = "7", pad_bits_after = "7")] c: u8,
+        #[deku(bits = 2)] d: u8,
+    }
+}
+
+// Each change of bit order leaves bits of the other order before a run.
+twins! {
+    #[deku(endian = "big")]
+    struct MixedOrderFast / MixedOrderSlow {
+        #[deku(bits = 3, bit_order = "lsb")] a: u8,
+        #[deku(bits = 4)] b: u8,
+        #[deku(bits = 6)] c: u8,
+        #[deku(bits = 11)] d: u16,
+        #[deku(bits = 5, bit_order = "lsb", endian = "little")] e: u8,
+        #[deku(bits = 11, bit_order = "lsb", endian = "little")] f: u16,
+        #[deku()] g: u16,
+        #[deku()] h: u32,
+        #[deku(bits = 5, bit_order = "lsb")] i: u8,
+        #[deku()] j: u16,
+        #[deku(endian = "little")] k: u16,
+        #[deku(endian = "little")] l: u8,
+        #[deku(bits = 3)] m: u8,
+        #[deku(bits = 8)] n: u8,
+    }
+}
+
+twins! {
+    #[deku(endian = "big")]
+    struct ArraysFast / ArraysSlow {
+        #[deku()] a: [u8; 4],
+        #[deku(bits = 3)] b: u8,
+        #[deku()] c: [u8; 3],
+        #[deku(bits = 5)] d: u8,
+        #[deku()] e: u16,
+        #[deku(bit_order = "msb")] f: [u8; 1],
+    }
+}
+
+// A `bool` of more than one bit has values that fail to read.
+twins! {
+    #[deku(endian = "big")]
+    struct WideBoolFast / WideBoolSlow {
+        #[deku(bits = 6)] a: u8,
+        #[deku(bits = 2)] b: bool,
+        #[deku()] c: bool,
+        #[deku(bits = 3)] d: bool,
+        #[deku(bits = 5)] e: u8,
     }
 }
 
@@ -689,6 +773,119 @@ macro_rules! from_ctx {
 from_ctx!(CtxFast);
 from_ctx!(CtxSlow, seek_from_current);
 
+/// A byte run whose endian comes from a `ctx`, and the twin.
+macro_rules! bytes_from_ctx {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "endian", ctx = "endian: deku::ctx::Endian")]
+        struct $name {
+            $(#[deku($extra = "0")])*
+            a: u16,
+            $(#[deku($extra = "0")])*
+            b: i32,
+            $(#[deku($extra = "0")])*
+            c: u128,
+        }
+        impl $name {
+            fn new((a, b, c): (u16, i32, u128)) -> Self {
+                Self { a, b, c }
+            }
+        }
+    };
+}
+
+bytes_from_ctx!(CtxBytesFast);
+bytes_from_ctx!(CtxBytesSlow, seek_from_current);
+
+/// As `instruction`, with an id wider than a byte and a pattern of each kind.
+macro_rules! wide_id {
+    ($name:ident, $bits:tt $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(id_type = "u16", bits = $bits, endian = "big")]
+        enum $name {
+            #[deku(id = 0)]
+            A(#[deku(bits = 6 $(, $extra = "0")*)] u8),
+            #[deku(id_pat = "1 | 3")]
+            B(u16, #[deku(bits = 14 $(, $extra = "0")*)] u16),
+            #[deku(id_pat = "4..512")]
+            C(
+                u16,
+                #[deku(bits = 1 $(, $extra = "0")*)] bool,
+                #[deku(bits = 21 $(, $extra = "0")*)] u32,
+            ),
+            #[deku(id_pat = "_")]
+            D(u16, #[deku(bits = 54 $(, $extra = "0")*)] u64),
+        }
+        impl $name {
+            fn new((which, id, a, b, c): (u8, u16, u8, bool, u64)) -> Self {
+                match which % 4 {
+                    0 => Self::A(a),
+                    1 => Self::B(1 + (id & 2), id),
+                    2 => Self::C(4 + id % 508, b, c as u32),
+                    _ => Self::D(512 + id % 512, c),
+                }
+            }
+        }
+    };
+}
+
+wide_id!(WideIdFast, 10);
+wide_id!(WideIdSlow, "5 + 5", seek_from_current);
+
+/// A `bit_field` that fills the widest run.
+#[derive(Copy, Clone, Debug, PartialEq, DekuRead, DekuWrite, DekuBitField)]
+#[deku(endian = "big", ctx = "_: deku::ctx::Endian")]
+struct Full(#[deku(bits = 64)] u64);
+
+/// A `bit_field` of whole bytes.
+#[derive(Copy, Clone, Debug, PartialEq, DekuRead, DekuWrite, DekuBitField)]
+#[deku(endian = "big", ctx = "_: deku::ctx::Endian")]
+struct Whole(#[deku(bits = 3)] u8, #[deku(bits = 5)] u8);
+
+/// Runs of only `bit_field` types: whole bytes, too wide, and packed.
+macro_rules! only_bit_fields {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "big")]
+        struct $name {
+            #[deku(bit_field $(, $extra = "0")*)]
+            a: Whole,
+            #[deku(bit_field $(, $extra = "0")*)]
+            b: Whole,
+            #[deku(assert = "true")]
+            split: u8,
+            #[deku(bit_field $(, $extra = "0")*)]
+            c: Full,
+            #[deku(bit_field $(, $extra = "0")*)]
+            d: Flag,
+            #[deku(assert = "true")]
+            again: u8,
+            #[deku(bit_field $(, $extra = "0")*)]
+            e: Flag,
+            #[deku(bit_field $(, $extra = "0")*)]
+            f: Whole,
+        }
+        impl $name {
+            fn new((a, b, split, c, d, again): (u8, u8, u8, u64, bool, u8)) -> Self {
+                let flag = if d { Flag::On } else { Flag::Off };
+                Self {
+                    a: Whole(a, b),
+                    b: Whole(b, a),
+                    split,
+                    c: Full(c),
+                    d: flag,
+                    again,
+                    e: flag,
+                    f: Whole(a, a),
+                }
+            }
+        }
+    };
+}
+
+only_bit_fields!(OnlyBitFieldsFast);
+only_bit_fields!(OnlyBitFieldsSlow, seek_from_current);
+
 /// A reader that counts the calls of `read`.
 struct Counting<'a> {
     inner: Cursor<&'a [u8]>,
@@ -934,9 +1131,16 @@ fn runs_with_assertions() {
             bytes(10),
             0usize..8,
             0usize..10,
+            produce::<bool>(),
         ))
         .cloned()
-        .for_each(|(tuple, data, offset, len)| {
+        .for_each(|(tuple, data, offset, len, passes)| {
+            let (a, b, c, _, e, f) = tuple;
+            let tuple = if passes {
+                (a % 10, b % 16, c & !1, 0x12, e % 4096, 1 + f % 15)
+            } else {
+                tuple
+            };
             assert_twins!(AssertFast, AssertSlow, tuple, data, offset, len);
         });
 }
@@ -949,9 +1153,16 @@ fn lsb0_runs_with_assertions() {
             bytes(8),
             0usize..8,
             0usize..8,
+            produce::<bool>(),
         ))
         .cloned()
-        .for_each(|(tuple, data, offset, len)| {
+        .for_each(|(tuple, data, offset, len, passes)| {
+            let (a, b, _, d) = tuple;
+            let tuple = if passes {
+                (a % 10, b % 4096, 0x34, d | 0x10)
+            } else {
+                tuple
+            };
             assert_twins!(LsbAssertFast, LsbAssertSlow, tuple, data, offset, len);
         });
 }
@@ -1050,8 +1261,142 @@ fn runs_with_order_from_ctx() {
                 read_at::<CtxFast, _>(&data, offset, ctx),
                 read_at::<CtxSlow, _>(&data, offset, ctx),
             );
+            assert_same_write_back::<CtxFast, CtxSlow, _>(&data, offset, ctx);
             let fast = CtxFast::new(tuple);
             let slow = CtxSlow::new(tuple);
+            assert_same_write(write_at(&fast, offset, ctx), write_at(&slow, offset, ctx));
+        });
+}
+
+#[test]
+fn runs_with_padding_at_the_limit() {
+    check!()
+        .with_generator((
+            produce::<(u8, u8, u8, u8)>(),
+            bytes(10),
+            0usize..8,
+            0usize..10,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(PadFast, PadSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn runs_after_bits_of_the_other_order() {
+    check!()
+        .with_generator((
+            produce::<(
+                (u8, u8, u8, u16, u8, u16, u16),
+                (u32, u8, u16, u16, u8, u8, u8),
+            )>(),
+            bytes(32),
+            0usize..8,
+            0usize..32,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            let ((a, b, c, d, e, f, g), (h, i, j, k, l, m, n)) = tuple;
+            let tuple = (a, b, c, d, e, f, g, h, i, j, k, l, m, n);
+            assert_twins!(MixedOrderFast, MixedOrderSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn byte_arrays() {
+    check!()
+        .with_generator((
+            produce::<([u8; 4], u8, [u8; 3], u8, u16, [u8; 1])>(),
+            bytes(16),
+            0usize..8,
+            0usize..16,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(ArraysFast, ArraysSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn runs_with_wide_bools() {
+    check!()
+        .with_generator((
+            produce::<(u8, bool, bool, bool, u8)>(),
+            bytes(6),
+            0usize..8,
+            0usize..6,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(
+                WideBoolFast,
+                WideBoolSlow,
+                tuple,
+                data,
+                offset,
+                len,
+                assert_same_read_but_short
+            );
+        });
+}
+
+#[test]
+fn enums_with_a_wide_id() {
+    check!()
+        .with_generator((
+            produce::<(u8, u16, u8, bool, u64)>(),
+            bytes(12),
+            0usize..8,
+            0usize..12,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(WideIdFast, WideIdSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn runs_of_only_bit_fields() {
+    check!()
+        .with_generator((
+            produce::<(u8, u8, u8, u64, bool, u8)>(),
+            bytes(18),
+            0usize..8,
+            0usize..18,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(
+                OnlyBitFieldsFast,
+                OnlyBitFieldsSlow,
+                tuple,
+                data,
+                offset,
+                len
+            );
+        });
+}
+
+#[test]
+fn byte_runs_with_endian_from_ctx() {
+    check!()
+        .with_generator((
+            produce::<(u16, i32, u128)>(),
+            bytes(32),
+            0usize..8,
+            produce::<bool>(),
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, little)| {
+            let ctx = if little { Endian::Little } else { Endian::Big };
+            assert_same_read(
+                read_at::<CtxBytesFast, _>(&data, offset, ctx),
+                read_at::<CtxBytesSlow, _>(&data, offset, ctx),
+            );
+            assert_same_write_back::<CtxBytesFast, CtxBytesSlow, _>(&data, offset, ctx);
+            let fast = CtxBytesFast::new(tuple);
+            let slow = CtxBytesSlow::new(tuple);
             assert_same_write(write_at(&fast, offset, ctx), write_at(&slow, offset, ctx));
         });
 }

@@ -380,8 +380,7 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
             let __deku_variant_id = (#id);
         }
     } else if let Some(bits) = super::const_id_bits(input) {
-        // The read `(Endian, BitSize)` makes of a big-endian unsigned id, with
-        // the width a constant, as a bit run reads.
+        // Pass the literal ID width as a const generic to the Msb0 reader.
         quote! {
             let __deku_variant_id = __deku_reader.read_bits_uint_msb0_const::<#bits>()? as #id_type;
         }
@@ -638,10 +637,9 @@ pub(crate) fn byte_array_len(input: &DekuData, f: &FieldData) -> Option<usize> {
     (len != 0).then_some(len)
 }
 
-/// One byte read for the whole run, then each field from its own bytes, in
-/// the run's byte order. The bytes and the values are those the fields'
-/// own reads give, and the one difference is on input too short for the
-/// whole run: the run reports `Incomplete` for all of it, and reads none.
+/// Read all fields into one buffer, then decode each field from its slice.
+/// With no buffered input, the reader calls `read_exact` once. If that call
+/// fails, the underlying stream may already have advanced.
 fn emit_byte_run_read(
     fields: &Fields<&FieldData>,
     start: usize,
@@ -699,9 +697,8 @@ fn emit_byte_run_read(
     Ok((idents, read))
 }
 
-/// One read for the whole run, then shift and mask each field out of it. This is
-/// what a hand-written parser does, and it replaces one `DekuReader` call plus one
-/// bit-cursor update per field with one of each per run.
+/// Extract the fields from a single integer. The bit reader may need
+/// several underlying reads to assemble it.
 #[cfg(feature = "bits")]
 fn emit_bit_run_read(
     input: &DekuData,
@@ -778,10 +775,9 @@ fn emit_bit_run_read(
         internals.push(internal);
     }
 
-    // A run of whole bytes on a cursor at a byte boundary is plain bytes,
-    // which one fixed-size read serves. The bit reader takes them one byte
-    // at a time. A run with a `bit_field` has no literal width, so it stays
-    // on the bit reader.
+    // A fixed-size read needs a whole number of bytes known at macro
+    // expansion time. A `bit_field` gets its width from a trait, so the
+    // macro uses the bit reader for any run that contains one.
     let lit_total: Option<usize> = run.iter().map(BitRunField::lit_span).sum();
     let read_run = match lit_total {
         Some(total) if total % 8 == 0 => {

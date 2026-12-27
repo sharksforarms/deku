@@ -506,9 +506,7 @@ impl<W: Write + Seek> Writer<W> {
     pub fn finalize(&mut self) -> Result<(), DekuError> {
         #[cfg(feature = "bits")]
         {
-            // With no bits pending there is nothing to pad. The write of no
-            // bits below cost about 225 instructions, at the end of each
-            // `to_bytes` and `to_slice`.
+            // Avoid passing an empty bit slice through the padding path.
             if self.leftover.0.is_empty() {
                 self.leftover.1 = Order::Msb0;
                 return Ok(());

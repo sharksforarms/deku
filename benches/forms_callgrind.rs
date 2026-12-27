@@ -1,5 +1,5 @@
-//! Instruction counts for instruction forms that a binary analysis tool reads
-//! from machine code: one 16- or 32-bit word per read, many times over.
+//! Instruction counts for decoding and rewriting 32-bit words, including
+//! Thumb calls encoded as a pair of 16-bit halfwords.
 //!
 //! The forms come from hereticus, which reads PowerPC words most significant
 //! bit first through a `bit_field` for each flag of a branch, and reads and

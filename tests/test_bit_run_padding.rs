@@ -1,6 +1,6 @@
-//! Bit fields with literal `pad_bits_before` and `pad_bits_after`, which join
-//! a run of adjacent bit fields. The padding must read and write as it does
-//! outside a run: dropped on the way in, and zero on the way out.
+//! Literal padding shorter than a byte can join a bit run. The reader
+//! discards the padding and the writer emits zeros. Whole-byte padding
+//! must preserve the ordinary reader's seek behavior.
 #![cfg(all(feature = "alloc", feature = "bits"))]
 
 #[path = "test_common/requests.rs"]

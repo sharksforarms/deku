@@ -780,9 +780,9 @@ fn a_byte_aligned_lsb0_parent_before_a_run() {
     }
 }
 
-/// A run of whole bytes reads with one fixed-size read where the cursor is
-/// at a byte boundary, and with the bit reader where it is not. Both must
-/// give the fields the unbatched struct does.
+/// This 32-bit run uses a fixed-size read with no buffered input.
+/// After a leading nibble it uses the bit reader. Both paths must
+/// decode the same field values for the same 32 bits.
 #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
 #[deku(
     endian = "big",

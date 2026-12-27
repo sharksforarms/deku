@@ -183,7 +183,7 @@ fn a_run_with_no_endian_reads_in_the_targets_byte_order() {
     assert_eq!((batched.first, batched.second), (plain.first, plain.second));
 }
 
-/// A field with an endian of its own ends the run before it.
+/// A change in byte order ends the current run.
 #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
 #[deku(endian = "big")]
 struct MixedOrder {

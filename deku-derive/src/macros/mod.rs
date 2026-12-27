@@ -480,9 +480,7 @@ pub(crate) enum BitRunField {
         ordered: bool,
         /// Whether a value can exceed `bits` at all. If not, no check is emitted.
         can_overflow: bool,
-        /// Whether the field takes its type's whole width, with no padding, so
-        /// it is a plain byte field rather than a packed one. A run of only
-        /// these is already served by the byte path.
+        /// True for a primitive at full width with no padding.
         whole_width: bool,
         /// The bits of `pad_bits_before`, which the run reads and drops.
         pad_before: usize,
@@ -556,8 +554,8 @@ impl BitRunField {
         }
     }
 
-    /// A plain byte field: a primitive filling its type. A `bit_field` is not
-    /// known to be one here; `batch_condition` settles it from the trait width.
+    /// A full-width primitive without padding. For `bit_field`, the
+    /// generated batch condition checks the trait width instead.
     fn whole_width(&self) -> bool {
         matches!(
             self,
@@ -640,8 +638,8 @@ pub(crate) fn batch_condition(run: &BitRun, crate_: &Ident) -> TokenStream {
     quote! { #(#widths != 0 && #widths <= 64 &&)* #total <= 64 #packed }
 }
 
-/// The width of a padding attribute, where it is a literal, and 0 where the
-/// field has none. `None` for a width only known at run time.
+/// Zero for absent padding, the literal width if it fits in `usize`, or
+/// `None` for other expressions (including named constants).
 #[cfg(feature = "bits")]
 fn literal_padding(pad: Option<&TokenStream>) -> Option<usize> {
     match pad {
@@ -659,9 +657,9 @@ fn is_bool(ty: &syn::Type) -> bool {
     matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("bool"))
 }
 
-/// A field a run can serve: a literal `bits` on an unsigned primitive or `bool`,
-/// or a `bit_field`, explicitly big-endian, `Msb0`, carrying nothing else.
-/// Anything else keeps its own read.
+/// Check a big-endian `Msb0` field for bit batching. Unsigned integers
+/// and booleans can use their full width or a literal bit count. Fields
+/// marked `bit_field` supply their own width and cannot have nonzero padding.
 #[cfg(feature = "bits")]
 pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> {
     if f.any_field_set_incompatible_with_bit_run() {
@@ -687,13 +685,11 @@ pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> 
     // Which overflow wording this field's own write would have used.
     let ordered = explicit_order.is_some();
 
-    // Padding of a literal width is bits like any other in the run, which the
-    // read drops and the write leaves zero, as `skip_bits` and the padding
-    // write do.
+    // The run discards padding on read and emits zeros on write.
     let pad_before = literal_padding(f.pad_bits_before.as_ref())?;
     let pad_after = literal_padding(f.pad_bits_after.as_ref())?;
-    // `skip_bits` seeks past whole bytes, which can succeed past the end of the
-    // input, and fails on a stream that cannot seek. A run would read them.
+    // Whole bytes of padding can trigger a seek, which may succeed past
+    // EOF on a cursor or fail on an unseekable stream.
     if pad_before >= 8 || pad_after >= 8 {
         return None;
     }
@@ -742,9 +738,8 @@ pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> 
     })
 }
 
-/// The literal `bits` of an enum id that one constant-width read can serve:
-/// an unsigned primitive, explicitly big-endian, `Msb0`, as `run_field` asks
-/// of a field. `None` for anything else, which keeps its own read.
+/// Return the literal bit width of an eligible big-endian `Msb0` enum ID.
+/// The width check uses the type name as written, before Rust resolves aliases.
 #[cfg(feature = "bits")]
 pub(crate) fn const_id_bits(input: &DekuData) -> Option<usize> {
     let id_type = syn::parse2::<syn::Ident>(input.id_type.clone()?).ok()?;
@@ -774,7 +769,7 @@ pub(crate) fn const_id_bits(input: &DekuData) -> Option<usize> {
     (1..=width).contains(&bits).then_some(bits)
 }
 
-/// A build with no `bits` feature reads no id narrower than its type.
+/// The constant-width bit reader requires the `bits` feature.
 #[cfg(not(feature = "bits"))]
 pub(crate) fn const_id_bits(_: &DekuData) -> Option<usize> {
     None
@@ -816,11 +811,8 @@ pub(crate) fn plan_bit_runs(
             run.push(field);
             j += 1;
         }
-        // A run of only whole-width fields is a stretch of plain bytes. A byte
-        // run reads those in one call, whereas a bit run sends them through
-        // the bit reader, which costs a `u64` accumulator and a shift and a mask
-        // per field for no gain. Batch only when the run holds a packed field, or
-        // a `bit_field` that may be one, which `batch_condition` then settles.
+        // Only pack a run if at least one field needs bit-level handling.
+        // The compiler checks trait-defined widths later in `batch_condition`.
         let packed = run.iter().any(|f| !f.whole_width());
         if run.len() >= 2 && packed {
             let len = run.len();
@@ -839,18 +831,18 @@ pub(crate) enum ReadRun {
     Bytes(ByteRun),
 }
 
-/// A run of adjacent whole-byte integers that one byte read can serve, and
-/// the `endian` they share, which is the target's where it is `None`.
+/// Adjacent integers decoded from one buffer. Each width is in bytes.
+/// An absent `endian` means the target's native byte order.
 pub(crate) struct ByteRun {
     pub(crate) endian: Option<syn::LitStr>,
     pub(crate) widths: Vec<usize>,
 }
 
-/// The most bytes one byte run reads. It bounds the buffer on the stack.
+/// Limit the size of the stack buffer in the generated reader.
 const BYTE_RUN_MAX_BYTES: usize = 64;
 
-/// The width in bytes of an integer type that `from_le_bytes` and
-/// `from_be_bytes` read, as deku reads it with only an `Endian`.
+/// Infer the width from a bare integer name. The macro cannot resolve
+/// aliases or tell whether a local type shadows that name.
 fn integer_bytes(ty: &syn::Type) -> Option<usize> {
     let syn::Type::Path(p) = ty else { return None };
     if p.qself.is_some() {
@@ -867,21 +859,18 @@ fn integer_bytes(ty: &syn::Type) -> Option<usize> {
     Some(bytes)
 }
 
-/// A field a byte run can serve, and the `endian` it reads in: an integer of
-/// whole bytes, `Msb0`, with no attribute that changes the bytes it reads or
-/// what they mean.
+/// Return the field's byte width and effective byte order if it can join a run.
 fn byte_run_field<'a>(
     input: &'a DekuData,
     f: &'a FieldData,
 ) -> Option<(usize, Option<&'a syn::LitStr>)> {
-    // The attributes a byte array excuses are the ones a byte run excuses:
-    // `endian`, `bit_order` and `update`. A `bits` or `bytes` width is a
-    // different read.
+    // As with byte arrays, only `endian`, `bit_order` and `update` are allowed.
+    // Explicit `bits` or `bytes` widths require the field's own reader.
     if f.any_field_set_incompatible_with_byte_array() {
         return None;
     }
-    // On an unaligned cursor `read_bytes_const_into` reverses the buffer for
-    // `Lsb0`, and a runtime order could be either.
+    // An unaligned Lsb0 read reverses the buffer. Reversing the entire
+    // run would also reverse field order, so require a known Msb0 order.
     #[cfg(feature = "bits")]
     if let Some(order) = f.bit_order.as_ref().or(input.bit_order.as_ref())
         && order.value() != "msb"
@@ -890,16 +879,16 @@ fn byte_run_field<'a>(
     }
     let bytes = integer_bytes(&f.ty)?;
     let endian = f.endian.as_ref().or(input.endian.as_ref());
-    // A run evaluates `endian` one time, but each field's own read evaluates it
-    // again. A call or a block can give a different value each time. A path
-    // cannot, and `little`, `big` and a `ctx` parameter all parse as one.
+    // A run evaluates `endian` once. Allow paths such as `big`, `little`
+    // and context variables. A call like `next_endian()` must run per field.
     if endian.is_some_and(|endian| endian.parse::<syn::Path>().is_err()) {
         return None;
     }
     Some((bytes, endian))
 }
 
-/// Plan bit runs first, then fill the gaps with runs of whole-byte integers.
+/// Plan bit runs first because they can include whole-byte fields.
+/// Group the remaining eligible integers into byte runs.
 pub(crate) fn plan_read_runs(
     input: &DekuData,
     fields: &Fields<&FieldData>,

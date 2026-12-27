@@ -928,12 +928,9 @@ impl FieldData {
         any_option_set || any_bool_set
     }
 
-    /// True if the field carries an attribute a batched read cannot reproduce:
-    /// anything that moves the cursor, makes the read conditional, or depends on a
-    /// value read earlier.
-    ///
-    /// Excuses `pad_bits_before` and `pad_bits_after`, which the run reads with
-    /// the field where their width is a literal: see `run_field`.
+    /// Reject attributes that require individual field handling, such as
+    /// assertions and conditional reads. `run_field` checks widths, padding
+    /// and byte and bit order separately.
     #[cfg(feature = "bits")]
     pub fn any_field_set_incompatible_with_bit_run(&self) -> bool {
         Self {
@@ -949,12 +946,9 @@ impl FieldData {
         .any_field_set()
     }
 
-    /// True if the field carries an attribute the one-call byte-array path
-    /// cannot reproduce.
-    ///
-    /// Excuses the three attributes a bit run excuses that do not change the
-    /// bytes, but not `bits` (a width on a byte array is a different read) or
-    /// `bit_field` (a byte array is not one).
+    /// Byte arrays and byte runs share this initial attribute check.
+    /// The caller checks `endian` and `bit_order` as needed. `update` only
+    /// affects the generated update method.
     pub fn any_field_set_incompatible_with_byte_array(&self) -> bool {
         Self {
             endian: None,

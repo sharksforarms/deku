@@ -153,8 +153,7 @@ macro_rules! narrow_read {
     }};
 }
 
-/// The widest read of [`Reader::read_bits_uint_msb0`] whose bits, with up to a
-/// byte of leftover, fit a `u64`.
+/// A 56-bit read leaves room in a `u64` for up to one byte of buffered input.
 #[cfg(feature = "bits")]
 const NARROW_BITS: usize = 56;
 
@@ -328,13 +327,8 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Skip `amt` bits, fewer than a byte, as `skip_bits` skips what does not
-    /// make a whole byte.
-    ///
-    /// An `Msb0` skip reads the bits as an integer, which consumes the same
-    /// input and leaves the same leftover as `read_bits_into`. Through
-    /// `read_bits_into`, a skip of a few bits cost about 800 instructions, as
-    /// its `BitSlice` copies one bit at a time.
+    /// Skip fewer than eight bits. For `Msb0`, discard the integer result
+    /// to avoid copying the skipped bits into a temporary bit slice.
     #[inline]
     #[cfg(feature = "bits")]
     fn skip_few_bits(&mut self, amt: usize, order: Order) -> Result<(), DekuError> {
@@ -536,15 +530,10 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// [`read_bits_uint_msb0`](Self::read_bits_uint_msb0) of `N` bits, a width
-    /// known at compile time, as the derive reads an enum id of a literal
-    /// `bits`.
-    ///
-    /// It is always inlined, so the masks and shifts of a narrow read fold to
-    /// constants. The runtime-width read stays small enough for a caller's
-    /// loop to inline it. A bit run keeps the runtime-width read: inlining
-    /// this one into each run took 2 to 8 percent more instructions in the
-    /// `bebits` benchmarks.
+    /// Read `N` bits in `Msb0` order, where `N` is in `1..=64`.
+    /// The derive uses this for eligible enum IDs so the compiler can fold
+    /// width-dependent masks and shifts. Inlining the same code into bit
+    /// runs increased instruction counts in the original `bebits` benchmarks.
     #[inline(always)]
     #[cfg(feature = "bits")]
     pub fn read_bits_uint_msb0_const<const N: usize>(&mut self) -> Result<u64, DekuError> {
@@ -556,27 +545,22 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// [`read_bits_uint_msb0`](Self::read_bits_uint_msb0) of at most
-    /// [`NARROW_BITS`], whose leftover and read bits fit a `u64`. A shift of a
-    /// `u128` takes several instructions where one of a `u64` takes one, and
-    /// most bit fields are this narrow.
+    /// Use a `u64` accumulator for reads of up to [`NARROW_BITS`] bits.
     #[inline]
     #[cfg(feature = "bits")]
     fn read_bits_uint_msb0_narrow(&mut self, amt: usize) -> Result<u64, DekuError> {
         narrow_read!(self, amt)
     }
 
-    /// The narrow read, always inlined, for
-    /// [`read_bits_uint_msb0_const`](Self::read_bits_uint_msb0_const). The
-    /// runtime-width entry keeps its own copy: one that calls an inlined
-    /// body is costed as larger, and a caller's loop then stops inlining it.
+    /// Keep the constant-width and runtime-width entry points separate
+    /// so only the constant-width path requests `inline(always)`.
     #[inline(always)]
     #[cfg(feature = "bits")]
     fn read_bits_uint_msb0_narrow_inlined(&mut self, amt: usize) -> Result<u64, DekuError> {
         narrow_read!(self, amt)
     }
 
-    /// [`read_bits_uint_msb0`](Self::read_bits_uint_msb0) of any width.
+    /// Use a `u128` accumulator for reads of 57 to 64 bits plus buffered input.
     #[inline]
     #[cfg(feature = "bits")]
     fn read_bits_uint_msb0_wide(&mut self, amt: usize) -> Result<u64, DekuError> {

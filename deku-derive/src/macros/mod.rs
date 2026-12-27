@@ -1,4 +1,3 @@
-#[cfg(feature = "bits")]
 use darling::ast::Fields;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{ToTokens, quote};
@@ -11,7 +10,6 @@ use syn::spanned::Spanned;
 use syn::token::Comma;
 
 use crate::Num;
-#[cfg(feature = "bits")]
 use crate::{DekuData, FieldData};
 
 #[cfg(feature = "bits")]
@@ -482,10 +480,12 @@ pub(crate) enum BitRunField {
         ordered: bool,
         /// Whether a value can exceed `bits` at all. If not, no check is emitted.
         can_overflow: bool,
-        /// Whether the field takes its type's whole width, so it is a plain byte
-        /// field rather than a packed one. A run of only these is already served
-        /// by the byte path.
+        /// True for a primitive at full width with no padding.
         whole_width: bool,
+        /// The bits of `pad_bits_before`, which the run reads and drops.
+        pad_before: usize,
+        /// The bits of `pad_bits_after`, which the run reads and drops.
+        pad_after: usize,
     },
     /// A `bit_field` field, whose type implements `DekuBitField`. Only the
     /// compiler knows the width, and the bits become a value through the trait.
@@ -511,6 +511,35 @@ impl BitRunField {
         }
     }
 
+    /// The bits of padding before and after the field.
+    pub(crate) fn padding(&self) -> (usize, usize) {
+        match self {
+            Self::Primitive {
+                pad_before,
+                pad_after,
+                ..
+            } => (*pad_before, *pad_after),
+            Self::BitField { .. } => (0, 0),
+        }
+    }
+
+    /// The bits the field takes in its run, with its padding, as a literal
+    /// where the width is known here.
+    pub(crate) fn lit_span(&self) -> Option<usize> {
+        let (before, after) = self.padding();
+        Some(before + self.lit_bits()? + after)
+    }
+
+    /// The bits the field takes in its run, with its padding.
+    pub(crate) fn span(&self, crate_: &Ident) -> TokenStream {
+        let (before, after) = self.padding();
+        let bits = self.bits(crate_);
+        match before + after {
+            0 => bits,
+            padding => quote! { (#bits + #padding) },
+        }
+    }
+
     /// A mask of the field's low `bits` bits.
     pub(crate) fn mask(&self, crate_: &Ident) -> TokenStream {
         match self {
@@ -525,8 +554,8 @@ impl BitRunField {
         }
     }
 
-    /// A plain byte field: a primitive filling its type. A `bit_field` is not
-    /// known to be one here; `batch_condition` settles it from the trait width.
+    /// A full-width primitive without padding. For `bit_field`, the
+    /// generated batch condition checks the trait width instead.
     fn whole_width(&self) -> bool {
         matches!(
             self,
@@ -542,15 +571,26 @@ impl BitRunField {
 #[cfg(feature = "bits")]
 pub(crate) type BitRun = Vec<BitRunField>;
 
-/// Sums the widths of `fields`, as a literal where every width is known here and
-/// as a constant expression otherwise.
+/// Sums the spans of `fields`, padding included, as a literal where every
+/// width is known here and as a constant expression otherwise.
 #[cfg(feature = "bits")]
 pub(crate) fn sum_bits(fields: &[&BitRunField], crate_: &Ident) -> TokenStream {
-    if let Some(total) = fields.iter().map(|f| f.lit_bits()).sum::<Option<usize>>() {
+    if let Some(total) = fields.iter().map(|f| f.lit_span()).sum::<Option<usize>>() {
         return quote! { #total };
     }
-    let terms = fields.iter().map(|f| f.bits(crate_));
+    let terms = fields.iter().map(|f| f.span(crate_));
     quote! { (#(#terms)+*) }
+}
+
+/// The bits of the run below the field at `offset`: the spans of the fields
+/// after it, and its own `pad_bits_after`.
+#[cfg(feature = "bits")]
+pub(crate) fn shift_of(fields: &[&BitRunField], offset: usize, crate_: &Ident) -> TokenStream {
+    let after = sum_bits(&fields[offset + 1..], crate_);
+    match fields[offset].padding().1 {
+        0 => after,
+        pad => quote! { (#after + #pad) },
+    }
 }
 
 /// Requires the trait of a `bit_field` outside a run too, so a wrong attribute
@@ -598,15 +638,28 @@ pub(crate) fn batch_condition(run: &BitRun, crate_: &Ident) -> TokenStream {
     quote! { #(#widths != 0 && #widths <= 64 &&)* #total <= 64 #packed }
 }
 
+/// Zero for absent padding, the literal width if it fits in `usize`, or
+/// `None` for other expressions (including named constants).
+#[cfg(feature = "bits")]
+fn literal_padding(pad: Option<&TokenStream>) -> Option<usize> {
+    match pad {
+        None => Some(0),
+        Some(tokens) => syn::parse2::<syn::LitInt>(tokens.clone())
+            .ok()?
+            .base10_parse()
+            .ok(),
+    }
+}
+
 /// A plain `bool`, which a run compares rather than casts.
 #[cfg(feature = "bits")]
 fn is_bool(ty: &syn::Type) -> bool {
     matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("bool"))
 }
 
-/// A field a run can serve: a literal `bits` on an unsigned primitive or `bool`,
-/// or a `bit_field`, explicitly big-endian, `Msb0`, carrying nothing else.
-/// Anything else keeps its own read.
+/// Check a big-endian `Msb0` field for bit batching. Unsigned integers
+/// and booleans can use their full width or a literal bit count. Fields
+/// marked `bit_field` supply their own width and cannot have nonzero padding.
 #[cfg(feature = "bits")]
 pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> {
     if f.any_field_set_incompatible_with_bit_run() {
@@ -632,10 +685,20 @@ pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> 
     // Which overflow wording this field's own write would have used.
     let ordered = explicit_order.is_some();
 
+    // The run discards padding on read and emits zeros on write.
+    let pad_before = literal_padding(f.pad_bits_before.as_ref())?;
+    let pad_after = literal_padding(f.pad_bits_after.as_ref())?;
+    // Whole bytes of padding can trigger a seek, which may succeed past
+    // EOF on a cursor or fail on an unseekable stream.
+    if pad_before >= 8 || pad_after >= 8 {
+        return None;
+    }
+
     // The width lives on the trait. `FieldData::validate` rejects a `bits`
-    // alongside it.
+    // alongside it. Its padding keeps it out of a run.
     if f.bit_field {
-        return Some(BitRunField::BitField { ty: f.ty.clone() });
+        return (pad_before == 0 && pad_after == 0)
+            .then(|| BitRunField::BitField { ty: f.ty.clone() });
     }
 
     let width = match &f.ty {
@@ -669,8 +732,47 @@ pub(crate) fn run_field(input: &DekuData, f: &FieldData) -> Option<BitRunField> 
         ty: f.ty.clone(),
         ordered,
         can_overflow,
-        whole_width: bits == width,
+        whole_width: bits == width && pad_before == 0 && pad_after == 0,
+        pad_before,
+        pad_after,
     })
+}
+
+/// Return the literal bit width of an eligible big-endian `Msb0` enum ID.
+/// The width check uses the type name as written, before Rust resolves aliases.
+#[cfg(feature = "bits")]
+pub(crate) fn const_id_bits(input: &DekuData) -> Option<usize> {
+    let id_type = syn::parse2::<syn::Ident>(input.id_type.clone()?).ok()?;
+    let width = match id_type.to_string().as_str() {
+        "u8" => u8::BITS as usize,
+        "u16" => u16::BITS as usize,
+        "u32" => u32::BITS as usize,
+        "u64" => u64::BITS as usize,
+        _ => return None,
+    };
+    if input.bytes.is_some() {
+        return None;
+    }
+    let endian = input.id_endian.as_ref().or(input.endian.as_ref())?;
+    if endian.value() != "big" {
+        return None;
+    }
+    if let Some(order) = input.bit_order.as_ref()
+        && order.value() != "msb"
+    {
+        return None;
+    }
+    let bits = match input.bits.as_ref()? {
+        crate::Num::LitInt(lit) => lit.base10_parse::<usize>().ok()?,
+        crate::Num::TokenStream(_) => return None,
+    };
+    (1..=width).contains(&bits).then_some(bits)
+}
+
+/// The constant-width bit reader requires the `bits` feature.
+#[cfg(not(feature = "bits"))]
+pub(crate) fn const_id_bits(_: &DekuData) -> Option<usize> {
+    None
 }
 
 /// Groups adjacent run-eligible fields, keyed by the index the run starts at.
@@ -701,7 +803,7 @@ pub(crate) fn plan_bit_runs(
             let Some(field) = run_field(input, fields.fields[j]) else {
                 break;
             };
-            let bits = field.lit_bits().unwrap_or(1);
+            let bits = field.lit_span().unwrap_or(1);
             if floor + bits > u64::BITS as usize {
                 break;
             }
@@ -709,11 +811,8 @@ pub(crate) fn plan_bit_runs(
             run.push(field);
             j += 1;
         }
-        // A run of only whole-width fields is a stretch of plain bytes. The byte
-        // path already reads those in one call, whereas a run sends them through
-        // the bit reader, which costs a `u64` accumulator and a shift and a mask
-        // per field for no gain. Batch only when the run holds a packed field, or
-        // a `bit_field` that may be one, which `batch_condition` then settles.
+        // Only pack a run if at least one field needs bit-level handling.
+        // The compiler checks trait-defined widths later in `batch_condition`.
         let packed = run.iter().any(|f| !f.whole_width());
         if run.len() >= 2 && packed {
             let len = run.len();
@@ -722,6 +821,124 @@ pub(crate) fn plan_bit_runs(
         } else {
             i += 1;
         }
+    }
+    runs
+}
+
+pub(crate) enum ReadRun {
+    #[cfg(feature = "bits")]
+    Bits(BitRun),
+    Bytes(ByteRun),
+}
+
+/// Adjacent integers decoded from one buffer. Each width is in bytes.
+/// An absent `endian` means the target's native byte order.
+pub(crate) struct ByteRun {
+    pub(crate) endian: Option<syn::LitStr>,
+    pub(crate) widths: Vec<usize>,
+}
+
+/// Limit the size of the stack buffer in the generated reader.
+const BYTE_RUN_MAX_BYTES: usize = 64;
+
+/// Infer the width from a bare integer name. The macro cannot resolve
+/// aliases or tell whether a local type shadows that name.
+fn integer_bytes(ty: &syn::Type) -> Option<usize> {
+    let syn::Type::Path(p) = ty else { return None };
+    if p.qself.is_some() {
+        return None;
+    }
+    let bytes = match p.path.get_ident()?.to_string().as_str() {
+        "u8" | "i8" => 1,
+        "u16" | "i16" => 2,
+        "u32" | "i32" => 4,
+        "u64" | "i64" => 8,
+        "u128" | "i128" => 16,
+        _ => return None,
+    };
+    Some(bytes)
+}
+
+/// Return the field's byte width and effective byte order if it can join a run.
+fn byte_run_field<'a>(
+    input: &'a DekuData,
+    f: &'a FieldData,
+) -> Option<(usize, Option<&'a syn::LitStr>)> {
+    // As with byte arrays, only `endian`, `bit_order` and `update` are allowed.
+    // Explicit `bits` or `bytes` widths require the field's own reader.
+    if f.any_field_set_incompatible_with_byte_array() {
+        return None;
+    }
+    // An unaligned Lsb0 read reverses the buffer. Reversing the entire
+    // run would also reverse field order, so require a known Msb0 order.
+    #[cfg(feature = "bits")]
+    if let Some(order) = f.bit_order.as_ref().or(input.bit_order.as_ref())
+        && order.value() != "msb"
+    {
+        return None;
+    }
+    let bytes = integer_bytes(&f.ty)?;
+    let endian = f.endian.as_ref().or(input.endian.as_ref());
+    // A run evaluates `endian` once. Allow paths such as `big`, `little`
+    // and context variables. A call like `next_endian()` must run per field.
+    if endian.is_some_and(|endian| endian.parse::<syn::Path>().is_err()) {
+        return None;
+    }
+    Some((bytes, endian))
+}
+
+/// Plan bit runs first because they can include whole-byte fields.
+/// Group the remaining eligible integers into byte runs.
+pub(crate) fn plan_read_runs(
+    input: &DekuData,
+    fields: &Fields<&FieldData>,
+    use_id: bool,
+) -> std::collections::HashMap<usize, ReadRun> {
+    let mut runs = std::collections::HashMap::new();
+    #[cfg(feature = "bits")]
+    for (start, run) in plan_bit_runs(input, fields, use_id) {
+        runs.insert(start, ReadRun::Bits(run));
+    }
+
+    // Skip the enum id storage field when its value has already been read.
+    let mut i = usize::from(use_id);
+    while i < fields.len() {
+        #[cfg(feature = "bits")]
+        if let Some(ReadRun::Bits(run)) = runs.get(&i) {
+            i += run.len();
+            continue;
+        }
+        let Some((first, endian)) = byte_run_field(input, fields.fields[i]) else {
+            i += 1;
+            continue;
+        };
+        let endian_value = endian.map(syn::LitStr::value);
+        let mut total = first;
+        let mut widths = vec![first];
+        let mut j = i + 1;
+        while j < fields.len() && !runs.contains_key(&j) {
+            let Some((bytes, field_endian)) = byte_run_field(input, fields.fields[j]) else {
+                break;
+            };
+            if field_endian.map(syn::LitStr::value) != endian_value
+                || total + bytes > BYTE_RUN_MAX_BYTES
+            {
+                break;
+            }
+            total += bytes;
+            widths.push(bytes);
+            j += 1;
+        }
+        if widths.len() >= 2 {
+            runs.insert(
+                i,
+                ReadRun::Bytes(ByteRun {
+                    endian: endian.cloned(),
+                    widths,
+                }),
+            );
+        }
+        i = j;
     }
     runs
 }
@@ -1029,6 +1246,39 @@ mod tests {
     }
 
     #[test]
+    fn literal_bit_padding_joins_the_run_with_its_field() {
+        let src = r#"#[deku(endian = "big")] struct Test {
+            #[deku(pad_bits_before = "5", bits = 3)] a: u8,
+            #[deku(bits = 4, pad_bits_after = "2")] b: u8,
+            #[deku(bits = 2)] c: u8,
+        }"#;
+        let data = DekuData::from_input(src.parse().unwrap()).expect("input should parse");
+        let fields = data.data.as_ref().take_struct().expect("a struct");
+        let runs = plan_bit_runs(&data, &fields, false);
+        let spans: Vec<Option<usize>> = runs[&0].iter().map(BitRunField::lit_span).collect();
+        assert_eq!(spans, vec![Some(8), Some(6), Some(2)]);
+    }
+
+    #[rstest]
+    #[case::under_a_byte_before("pad_bits_before = \"7\"", vec![(0, vec![4, 4, 4])])]
+    #[case::under_a_byte_after("pad_bits_after = \"7\"", vec![(0, vec![4, 4, 4])])]
+    #[case::a_byte_before("pad_bits_before = \"8\"", vec![(0, vec![4, 4])])]
+    #[case::a_byte_after("pad_bits_after = \"8\"", vec![(0, vec![4, 4])])]
+    fn a_byte_of_padding_keeps_its_field_out(
+        #[case] padding: &str,
+        #[case] expected: Vec<(usize, Vec<usize>)>,
+    ) {
+        let src = format!(
+            r#"#[deku(endian = "big")] struct Test {{
+                #[deku(bits = 4)] a: u8,
+                #[deku(bits = 4)] b: u8,
+                #[deku(bits = 4, {padding})] c: u8,
+            }}"#
+        );
+        assert_eq!(plan(&src), expected);
+    }
+
+    #[test]
     fn bits_must_be_a_literal_and_fit_the_type() {
         // A non-literal width is not known at expansion time.
         let src = r#"#[deku(endian = "big", ctx = "n: usize")] struct Test {
@@ -1049,9 +1299,9 @@ mod tests {
     /// otherwise batch, with the attribute on the first.
     #[rstest]
     #[case::bytes("bytes = 1")]
-    #[case::pad_bits_before("pad_bits_before = \"1\"")]
     #[case::pad_bytes_before("pad_bytes_before = \"1\"")]
-    #[case::pad_bits_after("pad_bits_after = \"1\"")]
+    #[case::pad_bits_before_of_run_time("pad_bits_before = \"n\"")]
+    #[case::pad_bits_after_of_run_time("pad_bits_after = \"n\"")]
     #[case::pad_bytes_after("pad_bytes_after = \"1\"")]
     #[case::cond("cond = \"true\"")]
     #[case::assert("assert = \"true\"")]
@@ -1542,6 +1792,206 @@ mod tests {
         let (read, write) = emitted(&be_struct(&[2, 3, 3]));
         for code in [&read, &write] {
             assert_eq!(code.matches("if const").count(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod byte_run_tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Every byte run the planner forms over a struct, by its start and the
+    /// width in bytes of each field.
+    fn plan(src: &str) -> Vec<(usize, Vec<usize>)> {
+        let data = DekuData::from_input(src.parse().unwrap()).expect("input should parse");
+        let fields = data
+            .data
+            .as_ref()
+            .take_struct()
+            .expect("test input should be a struct");
+        let mut runs = Vec::new();
+        for (start, run) in plan_read_runs(&data, &fields, false) {
+            match run {
+                ReadRun::Bytes(run) => runs.push((start, run.widths)),
+                #[cfg(feature = "bits")]
+                ReadRun::Bits(_) => {}
+            }
+        }
+        runs.sort();
+        runs
+    }
+
+    #[test]
+    fn adjacent_integers_share_one_read() {
+        let src =
+            r#"#[deku(endian = "big")] struct Test { a: u8, b: i16, c: u32, d: u64, e: u128 }"#;
+        assert_eq!(plan(src), vec![(0, vec![1, 2, 4, 8, 16])]);
+    }
+
+    #[test]
+    fn a_lone_integer_is_not_a_run() {
+        let src = r#"#[deku(endian = "big")] struct Test { a: u32, b: [u8; 4], c: u16 }"#;
+        assert_eq!(plan(src), vec![]);
+    }
+
+    #[rstest]
+    #[case::assert("assert = \"true\"")]
+    #[case::assert_eq("assert_eq = \"0\"")]
+    #[case::reader("reader = \"read_it()\"")]
+    #[case::writer("writer = \"write_it()\"")]
+    #[case::map("map = \"|v: u16| -> Result<_, DekuError> { Ok(v) }\"")]
+    #[case::ctx("ctx = \"order\"")]
+    #[case::skip("skip")]
+    #[case::cond("cond = \"true\"")]
+    #[case::temp("temp")]
+    #[case::bytes("bytes = 2")]
+    #[case::pad_bytes_before("pad_bytes_before = \"1\"")]
+    #[case::pad_bytes_after("pad_bytes_after = \"1\"")]
+    #[case::seek_rewind("seek_rewind")]
+    #[case::seek_from_current("seek_from_current = \"1\"")]
+    #[case::seek_from_end("seek_from_end = \"0\"")]
+    #[case::seek_from_start("seek_from_start = \"0\"")]
+    #[case::magic("magic = b\"\\x01\"")]
+    fn a_disqualifying_attribute_splits_byte_runs(#[case] attr: &str) {
+        assert_splits_byte_runs(attr);
+    }
+
+    #[cfg(feature = "bits")]
+    #[rstest]
+    #[case::bits("bits = 16")]
+    #[case::pad_bits_before("pad_bits_before = \"1\"")]
+    #[case::pad_bits_after("pad_bits_after = \"1\"")]
+    fn a_bit_attribute_splits_byte_runs(#[case] attr: &str) {
+        assert_splits_byte_runs(attr);
+    }
+
+    fn assert_splits_byte_runs(attr: &str) {
+        let src = format!(
+            r#"struct Test {{
+                a: u16, b: u16,
+                #[deku({attr})] c: u16,
+                d: u16, e: u16,
+            }}"#
+        );
+        assert_eq!(plan(&src), vec![(0, vec![2, 2]), (3, vec![2, 2])]);
+    }
+
+    #[test]
+    fn update_does_not_split_a_byte_run() {
+        let src = r#"struct Test {
+            a: u16,
+            #[deku(update = "1u16")] b: u16,
+            c: u16,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![2, 2, 2])]);
+    }
+
+    #[test]
+    fn a_field_of_another_type_or_attribute_splits_the_run() {
+        let src = r#"#[deku(endian = "big")] struct Test {
+            a: u16,
+            b: u16,
+            c: Other,
+            d: u16,
+            #[deku(assert_eq = "0")] e: u16,
+            f: u16,
+            g: u16,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![2, 2]), (5, vec![2, 2])]);
+    }
+
+    #[test]
+    fn a_field_of_another_endian_splits_the_run() {
+        let src = r#"#[deku(endian = "big")] struct Test {
+            a: u16,
+            b: u16,
+            #[deku(endian = "little")] c: u16,
+            #[deku(endian = "little")] d: u16,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![2, 2]), (2, vec![2, 2])]);
+    }
+
+    #[rstest]
+    #[case::ctx_parameter("endian")]
+    #[case::constant("Self::ENDIAN")]
+    fn an_endian_path_batches(#[case] endian: &str) {
+        let src = format!(r#"#[deku(endian = "{endian}")] struct Test {{ a: u16, b: u16 }}"#);
+        assert_eq!(plan(&src), vec![(0, vec![2, 2])]);
+    }
+
+    #[rstest]
+    #[case::call("next_endian()")]
+    #[case::reads_a_field("if *a == 0 { Endian::Big } else { Endian::Little }")]
+    fn an_endian_expression_is_no_byte_run(#[case] endian: &str) {
+        let src = format!(r#"#[deku(endian = "{endian}")] struct Test {{ a: u16, b: u16 }}"#);
+        assert_eq!(plan(&src), vec![]);
+    }
+
+    #[test]
+    fn a_run_is_capped_and_the_next_one_starts_there() {
+        let src = r#"struct Test { a: u128, b: u128, c: u128, d: u128, e: u64, f: u64 }"#;
+        assert_eq!(plan(src), vec![(0, vec![16, 16, 16, 16]), (4, vec![8, 8])]);
+    }
+
+    #[test]
+    fn a_field_with_a_width_is_no_byte_run() {
+        let src = r#"#[deku(endian = "big")] struct Test {
+            #[deku(bytes = 2)] a: u32,
+            #[deku(bytes = 2)] b: u32,
+        }"#;
+        assert_eq!(plan(src), vec![]);
+    }
+
+    #[cfg(feature = "bits")]
+    #[test]
+    fn an_lsb_order_is_no_byte_run() {
+        let src = r#"#[deku(endian = "little", bit_order = "lsb")] struct Test { a: u32, b: u32 }"#;
+        assert_eq!(plan(src), vec![]);
+    }
+
+    #[cfg(feature = "bits")]
+    #[test]
+    fn fields_a_bit_run_takes_are_left_to_it() {
+        let src = r#"#[deku(endian = "big")] struct Test {
+            a: i16, b: i16,
+            c: u16, #[deku(bits = 4)] d: u8,
+            e: i16, f: i16,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![2, 2]), (4, vec![2, 2])]);
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "bits")]
+mod const_id_tests {
+    use super::*;
+
+    fn id_bits(src: &str) -> Option<usize> {
+        const_id_bits(&DekuData::from_input(src.parse().unwrap()).expect("input should parse"))
+    }
+
+    #[test]
+    fn a_literal_big_endian_id_reads_as_a_constant() {
+        let src =
+            r#"#[deku(id_type = "u8", bits = 5, endian = "big")] enum T { #[deku(id = 1)] A }"#;
+        assert_eq!(id_bits(src), Some(5));
+        let src = r#"#[deku(id_type = "u16", bits = 12, id_endian = "big")] enum T { #[deku(id = 1)] A }"#;
+        assert_eq!(id_bits(src), Some(12));
+    }
+
+    #[test]
+    fn any_other_id_keeps_its_own_read() {
+        for src in [
+            r#"#[deku(id_type = "u8", bits = 5)] enum T { #[deku(id = 1)] A }"#,
+            r#"#[deku(id_type = "u8", bits = 5, endian = "little")] enum T { #[deku(id = 1)] A }"#,
+            r#"#[deku(id_type = "u8", bits = 5, endian = "e", ctx = "e: deku::ctx::Endian")] enum T { #[deku(id = 1)] A }"#,
+            r#"#[deku(id_type = "u8", bits = 5, endian = "big", bit_order = "lsb")] enum T { #[deku(id = 1)] A }"#,
+            r#"#[deku(id_type = "i8", bits = 5, endian = "big")] enum T { #[deku(id = 1)] A }"#,
+            r#"#[deku(id_type = "u8", endian = "big")] enum T { #[deku(id = 1)] A }"#,
+        ] {
+            assert_eq!(id_bits(src), None, "{src}");
         }
     }
 }

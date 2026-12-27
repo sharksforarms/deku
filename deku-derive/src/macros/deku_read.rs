@@ -19,7 +19,7 @@ use crate::{DekuData, DekuDataEnum, DekuDataStruct, FieldData, Id, from_token};
 
 #[cfg(feature = "bits")]
 use super::{BitRunField, batch_condition, bit_field_bound, is_bool, needs_fallback, sum_bits};
-use super::{gen_internal_field_ident, gen_type_from_ctx_id};
+use super::{ReadRun, gen_internal_field_ident, gen_type_from_ctx_id};
 
 pub(crate) fn emit_deku_read(input: &DekuData) -> Result<TokenStream, syn::Error> {
     match &input.data {
@@ -379,6 +379,11 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
         quote! {
             let __deku_variant_id = (#id);
         }
+    } else if let Some(bits) = super::const_id_bits(input) {
+        // Pass the literal ID width as a const generic to the Msb0 reader.
+        quote! {
+            let __deku_variant_id = __deku_reader.read_bits_uint_msb0_const::<#bits>()? as #id_type;
+        }
     } else if id_type.is_some() {
         quote! {
             let __deku_variant_id = <#id_type>::from_reader_with_ctx(__deku_reader,  (#id_args))?;
@@ -554,33 +559,28 @@ fn emit_field_reads(
     let mut field_reads = Vec::with_capacity(fields.len());
     let mut field_idents = Vec::with_capacity(fields.len());
 
-    let mut use_id = use_id;
-
-    #[cfg(feature = "bits")]
-    let runs = super::plan_bit_runs(input, fields, use_id);
-
+    let runs = super::plan_read_runs(input, fields, use_id);
     let mut i = 0;
     while i < fields.len() {
-        #[cfg(feature = "bits")]
         if let Some(run) = runs.get(&i) {
-            let (idents, read) = emit_bit_run_read(input, fields, i, run, ident)?;
-            for field_ident in idents {
-                field_idents.push(FieldIdent {
-                    field_ident,
-                    is_temp: false,
-                });
-            }
+            let (idents, read) = match run {
+                #[cfg(feature = "bits")]
+                ReadRun::Bits(run) => emit_bit_run_read(input, fields, i, run, ident)?,
+                ReadRun::Bytes(run) => emit_byte_run_read(fields, i, run, ident)?,
+            };
+            i += idents.len();
+            field_idents.extend(idents.into_iter().map(|field_ident| FieldIdent {
+                field_ident,
+                is_temp: false,
+            }));
             field_reads.push(read);
-            i += run.len();
-            use_id = false;
             continue;
         }
 
         let f = fields.fields[i];
         #[cfg(feature = "bits")]
         field_reads.push(bit_field_bound(f));
-        let (field_ident, field_read) = emit_field_read(input, i, f, ident, use_id)?;
-        use_id = false;
+        let (field_ident, field_read) = emit_field_read(input, i, f, ident, use_id && i == 0)?;
         field_idents.push(FieldIdent {
             field_ident,
             is_temp: f.temp,
@@ -637,9 +637,68 @@ pub(crate) fn byte_array_len(input: &DekuData, f: &FieldData) -> Option<usize> {
     (len != 0).then_some(len)
 }
 
-/// One read for the whole run, then shift and mask each field out of it. This is
-/// what a hand-written parser does, and it replaces one `DekuReader` call plus one
-/// bit-cursor update per field with one of each per run.
+/// Read all fields into one buffer, then decode each field from its slice.
+/// With no buffered input, the reader calls `read_exact` once. If that call
+/// fails, the underlying stream may already have advanced.
+fn emit_byte_run_read(
+    fields: &Fields<&FieldData>,
+    start: usize,
+    run: &super::ByteRun,
+    ident: &TokenStream,
+) -> Result<(Vec<TokenStream>, TokenStream), syn::Error> {
+    let crate_ = super::get_crate_name();
+    let buffer = quote::format_ident!("__deku_byte_run_{}", start);
+    let endian = quote::format_ident!("__deku_byte_run_endian_{}", start);
+    let endian_value = match &run.endian {
+        Some(endian) => super::gen_endian_from_str(endian)?,
+        None => quote! { ::#crate_::ctx::Endian::default() },
+    };
+    let ident = ident.to_string();
+
+    let mut idents = Vec::with_capacity(run.widths.len());
+    let mut extracts = TokenStream::new();
+    let mut at = 0usize;
+    for (offset, &bytes) in run.widths.iter().enumerate() {
+        let f = fields.fields[start + offset];
+        let field_ident = f.get_ident(start + offset, true);
+        let internal = gen_internal_field_ident(&field_ident);
+        let ty = &f.ty;
+        let end = at + bytes;
+        let trace_field_log = if cfg!(feature = "logging") {
+            let field_ident_str = field_ident.to_string();
+            quote! { ::#crate_::log::trace!("Reading: {}.{}", #ident, #field_ident_str); }
+        } else {
+            quote! {}
+        };
+        extracts.extend(quote! {
+            #trace_field_log
+            let #internal = {
+                let __deku_bytes = <[u8; #bytes]>::try_from(&#buffer[#at..#end])
+                    .expect("a byte run holds the bytes of each of its fields");
+                if #endian.is_le() {
+                    <#ty>::from_le_bytes(__deku_bytes)
+                } else {
+                    <#ty>::from_be_bytes(__deku_bytes)
+                }
+            };
+            let #field_ident = &#internal;
+        });
+        idents.push(field_ident);
+        at = end;
+    }
+
+    let total = at;
+    let read = quote! {
+        let #endian: ::#crate_::ctx::Endian = #endian_value;
+        let mut #buffer = [0u8; #total];
+        __deku_reader.read_bytes_const_into::<#total>(&mut #buffer, ::#crate_::ctx::Order::default())?;
+        #extracts
+    };
+    Ok((idents, read))
+}
+
+/// Extract the fields from a single integer. The bit reader may need
+/// several underlying reads to assemble it.
 #[cfg(feature = "bits")]
 fn emit_bit_run_read(
     input: &DekuData,
@@ -664,7 +723,7 @@ fn emit_bit_run_read(
         let field_ident = f.get_ident(start + offset, true);
         let internal = gen_internal_field_ident(&field_ident);
         // How many bits of the run sit below this field.
-        let shift = sum_bits(&refs[offset + 1..], &crate_);
+        let shift = super::shift_of(&refs, offset, &crate_);
         let extract = match field {
             BitRunField::Primitive { bits, ty, .. } => {
                 let mask = field.mask(&crate_);
@@ -716,8 +775,32 @@ fn emit_bit_run_read(
         internals.push(internal);
     }
 
+    // A fixed-size read needs a whole number of bytes known at macro
+    // expansion time. A `bit_field` gets its width from a trait, so the
+    // macro uses the bit reader for any run that contains one.
+    let lit_total: Option<usize> = run.iter().map(BitRunField::lit_span).sum();
+    let read_run = match lit_total {
+        Some(total) if total % 8 == 0 => {
+            let bytes = total / 8;
+            let skip = 8 - bytes;
+            quote! {
+                if __deku_reader.leftover.is_none() {
+                    let mut __deku_run_bytes = [0u8; 8];
+                    __deku_reader.read_bytes_const_into::<#bytes>(
+                        ::core::convert::TryInto::try_into(&mut __deku_run_bytes[#skip..])
+                            .expect("a run of whole bytes"),
+                        ::#crate_::ctx::Order::Msb0,
+                    )?;
+                    u64::from_be_bytes(__deku_run_bytes)
+                } else {
+                    __deku_reader.read_bits_uint_msb0(#total)?
+                }
+            }
+        }
+        _ => quote! { __deku_reader.read_bits_uint_msb0(#total)? },
+    };
     let batched = quote! {
-        let #run_ident: u64 = __deku_reader.read_bits_uint_msb0(#total)?;
+        let #run_ident: u64 = #read_run;
         #extracts
     };
 

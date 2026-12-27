@@ -5,6 +5,9 @@
 //! field from a run while being a no-op.
 #![cfg(all(feature = "alloc", feature = "bits"))]
 
+#[path = "test_common/requests.rs"]
+pub mod requests;
+
 use deku::prelude::*;
 
 /// A bit-packed header: 5 fields, 48 bits. Declared twice from one definition so
@@ -69,7 +72,7 @@ fn batched_matches_unbatched() {
 #[test]
 fn known_wire_yields_hand_computed_fields() {
     let data = [0xABu8, 0xCD, 0xEF, 0x12, 0x34, 0x56];
-    let (_, h) = Batched::from_bytes((&data, 0)).unwrap();
+    let h = requests::assert_read_requests::<Batched>(&data, &[6]);
     assert_eq!(
         h,
         Batched {
@@ -80,6 +83,7 @@ fn known_wire_yields_hand_computed_fields() {
             length: 13398,
         }
     );
+    requests::assert_write_requests(&h, &[6]);
     assert_eq!(h.to_bytes().unwrap(), data);
 }
 
@@ -773,5 +777,66 @@ fn a_byte_aligned_lsb0_parent_before_a_run() {
         assert_eq!(bb, pb, "write, seed {seed}");
         // Neither path may reorder the child's bytes, so both round-trip.
         assert_eq!(bb, data, "round-trip, seed {seed}");
+    }
+}
+
+/// This 32-bit run uses a fixed-size read with no buffered input.
+/// After a leading nibble it uses the bit reader. Both paths must
+/// decode the same field values for the same 32 bits.
+#[derive(Debug, PartialEq, DekuRead, DekuWrite)]
+#[deku(
+    endian = "big",
+    ctx = "_: deku::ctx::Endian",
+    ctx_default = "deku::ctx::Endian::Big"
+)]
+struct WordForm {
+    #[deku(bits = 6)]
+    opcode: u8,
+    #[deku(bits = 5)]
+    rt: u8,
+    #[deku(bits = 5)]
+    ra: u8,
+    #[deku(bits = 16)]
+    d: u16,
+}
+
+#[derive(Debug, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "big")]
+struct AfterANibble {
+    #[deku(bits = 4)]
+    lead: u8,
+    form: WordForm,
+    #[deku(bits = 4)]
+    tail: u8,
+}
+
+#[test]
+fn aligned_word_uses_one_read_and_write() {
+    let word = requests::assert_read_requests::<WordForm>(&[0x12, 0x34, 0x56, 0x78], &[4]);
+    requests::assert_write_requests(&word, &[4]);
+}
+
+#[test]
+fn a_run_of_whole_bytes_reads_the_same_aligned_or_not() {
+    for seed in 1..5_000u32 {
+        let data = wire(5, seed);
+        let word = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        let (_, aligned) = WordForm::from_bytes((&data, 0)).unwrap();
+        let expected = WordForm {
+            opcode: (word >> 26) as u8,
+            rt: (word >> 21 & 0x1f) as u8,
+            ra: (word >> 16 & 0x1f) as u8,
+            d: word as u16,
+        };
+        assert_eq!(aligned, expected, "seed {seed}");
+
+        let shifted = u64::from_be_bytes([0, 0, 0, data[0], data[1], data[2], data[3], data[4]]);
+        let (_, after) = AfterANibble::from_bytes((&data, 0)).unwrap();
+        let inner = (shifted >> 4) as u32;
+        assert_eq!(after.lead, (shifted >> 36) as u8, "seed {seed}");
+        assert_eq!(after.form.d, inner as u16, "seed {seed}");
+        assert_eq!(after.form.opcode, (inner >> 26) as u8, "seed {seed}");
+        assert_eq!(after.tail, (shifted & 0xf) as u8, "seed {seed}");
+        assert_eq!(after.to_bytes().unwrap(), data, "seed {seed}");
     }
 }

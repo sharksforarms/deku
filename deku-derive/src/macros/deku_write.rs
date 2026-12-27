@@ -149,15 +149,11 @@ fn emit_struct(input: &DekuData) -> Result<TokenStream, syn::Error> {
         }
     };
 
-    // avoid outputing `use core::convert::TryInto` if update() function is empty
-    let update_use = check_update_use(&field_updates);
-
     tokens.extend(quote! {
         #[automatically_derived]
         impl #imp ::#crate_::DekuUpdate for #ident #wher {
             #[inline]
             fn update(&mut self) -> core::result::Result<(), ::#crate_::DekuError> {
-                #update_use
                 #(#field_updates)*
 
                 Ok(())
@@ -407,16 +403,11 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
         Ok(())
     };
 
-    // avoid outputting `use core::convert::TryInto` if update() function is empty
-    let update_use = check_update_use(&variant_updates);
-
     tokens.extend(quote! {
         #[automatically_derived]
         impl #imp ::#crate_::DekuUpdate for #ident #wher {
             #[inline]
             fn update(&mut self) -> core::result::Result<(), ::#crate_::DekuError> {
-                #update_use
-
                 match self {
                     #(#variant_updates),*
                 }
@@ -539,7 +530,7 @@ fn emit_bit_run_write(
         let f = fields.fields[start + offset];
         let field_ident = f.get_ident(start + offset, object_prefix.is_none());
         // How many bits of the run sit below this field.
-        let shift = sum_bits(&refs[offset + 1..], &crate_);
+        let shift = super::shift_of(&refs, offset, &crate_);
         let mask = field.mask(&crate_);
 
         if cfg!(feature = "logging") {
@@ -587,7 +578,16 @@ fn emit_bit_run_write(
         };
 
         terms.push(quote! { ((#value & #mask) << #shift) });
+        // Padding goes out as zero bits of its own width, as the padding write
+        // of a field outside a run does.
+        let (pad_before, pad_after) = field.padding();
+        if pad_before != 0 {
+            widths.push(quote! { #pad_before });
+        }
         widths.push(field.bits(&crate_));
+        if pad_after != 0 {
+            widths.push(quote! { #pad_after });
+        }
     }
 
     let batched = quote! {
@@ -657,7 +657,7 @@ fn emit_field_update(
 
     f.update.as_ref().map(|field_update| {
         quote! {
-            #deref #object_prefix #field_ident = (#field_update).try_into()?;
+            #deref #object_prefix #field_ident = ::core::convert::TryInto::try_into(#field_update)?;
         }
     })
 }
@@ -1033,15 +1033,6 @@ fn emit_field_write(
     };
 
     Ok(field_write)
-}
-
-/// avoid outputing `use core::convert::TryInto` if update() function is generated with empty Vec
-fn check_update_use<T>(vec: &[T]) -> TokenStream {
-    if !vec.is_empty() {
-        quote! {use core::convert::TryInto;}
-    } else {
-        quote! {}
-    }
 }
 
 #[cfg(test)]

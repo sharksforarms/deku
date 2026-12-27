@@ -102,6 +102,61 @@ impl<R: Read + Seek> AsMut<R> for Reader<R> {
     }
 }
 
+/// The body of [`Reader::read_bits_uint_msb0`] for at most [`NARROW_BITS`],
+/// for its two entries to share.
+#[cfg(feature = "bits")]
+macro_rules! narrow_read {
+    ($self:ident, $amt:ident) => {{
+        let (reader, amt) = (&mut *$self, $amt);
+        let mut acc: u64 = 0;
+        let mut have: usize = 0;
+        match reader.leftover.take() {
+            Some(Leftover::Byte(byte)) => {
+                acc = u64::from(byte);
+                have = 8;
+            }
+            Some(Leftover::Bits(bits)) => {
+                let (byte, size) = bits.as_msb0_byte();
+                if size != 0 {
+                    acc = u64::from(byte >> (8 - size));
+                    have = size;
+                }
+            }
+            None => {}
+        }
+
+        // One byte at a time, for the reasons `read_bits_uint_msb0_wide` gives.
+        while have < amt {
+            let mut buf = [0u8; 1];
+            if let Err(e) = reader.inner.read_exact(&mut buf) {
+                if e.kind() == ErrorKind::UnexpectedEof {
+                    return Err(DekuError::Incomplete(NeedSize::new(amt)));
+                }
+                return Err(DekuError::Io(e.kind()));
+            }
+            acc = (acc << 8) | u64::from(buf[0]);
+            have += 8;
+        }
+
+        let rest = have - amt;
+        let value = (acc >> rest) & ((1u64 << amt) - 1);
+        if rest != 0 {
+            let tail = (acc & ((1u64 << rest) - 1)) as u8;
+            reader.leftover = Some(Leftover::Bits(crate::BoundedBitVec::from_msb0_byte(
+                tail << (8 - rest),
+                rest,
+            )));
+        }
+
+        reader.bits_read += amt;
+        Ok(value)
+    }};
+}
+
+/// A 56-bit read leaves room in a `u64` for up to one byte of buffered input.
+#[cfg(feature = "bits")]
+const NARROW_BITS: usize = 56;
+
 impl<R: Read + Seek> Reader<R> {
     /// Create a new `Reader`
     #[inline]
@@ -232,10 +287,15 @@ impl<R: Read + Seek> Reader<R> {
             }
 
             if let Some(Leftover::Bits(bits)) = &self.leftover {
-                let mut buf = bitarr!(u8, Msb0; 0; 8);
                 let needed = core::cmp::min(amt, bits.len());
                 amt -= needed;
-                self.read_bits_into(&mut buf[..needed], _order)?;
+                // A leftover byte gives 8 bits, which `skip_few_bits` does not take.
+                if needed < 8 {
+                    self.skip_few_bits(needed, _order)?;
+                } else {
+                    let mut buf = bitarr!(u8, Msb0; 0; 8);
+                    self.read_bits_into(&mut buf[..needed], _order)?;
+                }
             }
 
             let bytes_amt = amt / 8;
@@ -252,8 +312,7 @@ impl<R: Read + Seek> Reader<R> {
 
             // Save, and keep the leftover bits since the read will most likely be less than a byte
             // Note that the leftover bits are kept in self.leftover
-            let mut buf = bitarr!(u8, Msb0; 0; 8);
-            self.read_bits_into(&mut buf[..bits_amt], _order)?;
+            self.skip_few_bits(bits_amt, _order)?;
         }
 
         #[cfg(not(feature = "bits"))]
@@ -266,6 +325,23 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         Ok(())
+    }
+
+    /// Skip fewer than eight bits. For `Msb0`, discard the integer result
+    /// to avoid copying the skipped bits into a temporary bit slice.
+    #[inline]
+    #[cfg(feature = "bits")]
+    fn skip_few_bits(&mut self, amt: usize, order: Order) -> Result<(), DekuError> {
+        debug_assert!(amt < 8);
+        if amt == 0 {
+            return Ok(());
+        }
+        if order == Order::Msb0 {
+            self.read_bits_uint_msb0(amt)?;
+            return Ok(());
+        }
+        let mut buf = bitarr!(u8, Msb0; 0; 8);
+        self.read_bits_into(&mut buf[..amt], order)
     }
 
     /// Attempt to read bits from `Reader`. If enough bits are already "Read",
@@ -447,7 +523,47 @@ impl<R: Read + Seek> Reader<R> {
     #[cfg(feature = "bits")]
     pub fn read_bits_uint_msb0(&mut self, amt: usize) -> Result<u64, DekuError> {
         debug_assert!((1..=64).contains(&amt));
+        if amt <= NARROW_BITS {
+            self.read_bits_uint_msb0_narrow(amt)
+        } else {
+            self.read_bits_uint_msb0_wide(amt)
+        }
+    }
 
+    /// Read `N` bits in `Msb0` order, where `N` is in `1..=64`.
+    /// The derive uses this for eligible enum IDs so the compiler can fold
+    /// width-dependent masks and shifts. Inlining the same code into bit
+    /// runs increased instruction counts in the original `bebits` benchmarks.
+    #[inline(always)]
+    #[cfg(feature = "bits")]
+    pub fn read_bits_uint_msb0_const<const N: usize>(&mut self) -> Result<u64, DekuError> {
+        const { assert!(N >= 1 && N <= 64) };
+        if N <= NARROW_BITS {
+            self.read_bits_uint_msb0_narrow_inlined(N)
+        } else {
+            self.read_bits_uint_msb0_wide(N)
+        }
+    }
+
+    /// Use a `u64` accumulator for reads of up to [`NARROW_BITS`] bits.
+    #[inline]
+    #[cfg(feature = "bits")]
+    fn read_bits_uint_msb0_narrow(&mut self, amt: usize) -> Result<u64, DekuError> {
+        narrow_read!(self, amt)
+    }
+
+    /// Keep the constant-width and runtime-width entry points separate
+    /// so only the constant-width path requests `inline(always)`.
+    #[inline(always)]
+    #[cfg(feature = "bits")]
+    fn read_bits_uint_msb0_narrow_inlined(&mut self, amt: usize) -> Result<u64, DekuError> {
+        narrow_read!(self, amt)
+    }
+
+    /// Use a `u128` accumulator for reads of 57 to 64 bits plus buffered input.
+    #[inline]
+    #[cfg(feature = "bits")]
+    fn read_bits_uint_msb0_wide(&mut self, amt: usize) -> Result<u64, DekuError> {
         // Up to 7 leftover bits plus 64 requested does not fit a u64.
         let mut acc: u128 = 0;
         let mut have: usize = 0;
@@ -882,6 +998,45 @@ mod tests {
         let result = reader.read_bytes(2, &mut buf, Order::Msb0);
 
         assert!(matches!(result, Err(DekuError::InvalidParam(_))));
+    }
+
+    #[test]
+    #[cfg(feature = "bits")]
+    fn wide_reads_consume_lookahead_and_preserve_trailing_bits() {
+        let mut reader = Reader::new(Cursor::new(hex!("fedcba9876543210")));
+        assert!(!reader.try_end().unwrap());
+        assert_eq!(
+            reader.read_bits_uint_msb0(57).unwrap(),
+            0xfedc_ba98_7654_3210u64 >> 7
+        );
+        assert_eq!(reader.read_bits_uint_msb0(7).unwrap(), 0x10);
+        assert_eq!(reader.bits_read, 64);
+
+        let mut reader = Reader::new(Cursor::new(hex!("0123456789abcdefab")));
+        assert_eq!(reader.read_bits_uint_msb0(4).unwrap(), 0);
+        assert_eq!(
+            reader.read_bits_uint_msb0_const::<64>().unwrap(),
+            0x1234_5678_9abc_defa
+        );
+        assert_eq!(reader.read_bits_uint_msb0(4).unwrap(), 0xb);
+        assert_eq!(reader.bits_read, 72);
+    }
+
+    #[test]
+    #[cfg(feature = "bits")]
+    fn wide_reads_distinguish_short_input_from_io_errors() {
+        let mut reader = Reader::new(Cursor::new([0; 7]));
+        assert_eq!(
+            reader.read_bits_uint_msb0(57),
+            Err(DekuError::Incomplete(NeedSize::new(57)))
+        );
+        let mut reader = Reader::new(ErrorReader {
+            kind: ErrorKind::Other,
+        });
+        assert_eq!(
+            reader.read_bits_uint_msb0_const::<64>(),
+            Err(DekuError::Io(ErrorKind::Other))
+        );
     }
 
     #[test]

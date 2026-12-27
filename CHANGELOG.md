@@ -10,6 +10,26 @@
   earlier fields.
   ([#717](https://github.com/sharksforarms/deku/pull/717))
 
+### Other
+
+- `DekuRead` can read adjacent whole-byte integers together in groups of
+  up to 64 bytes. Fields must share the same byte order and use `Msb0`.
+  A context variable such as `endian` can be shared. An expression such
+  as `next_endian()` still runs once per field. On short input, `Incomplete`
+  may report the size of the entire group.
+- `DekuRead` can read a group of packed fields with one `read_exact` call
+  when their literal widths add up to whole bytes and the reader has
+  no buffered input.
+- Big-endian `Msb0` bit runs now support literal `pad_bits_before` and
+  `pad_bits_after` values below eight bits on primitive fields. Larger
+  values keep the field out of the run so the reader can still seek.
+- The `Msb0` integer reader uses a `u64` accumulator for reads of up to
+  56 bits. `skip_bits` uses this path for skips shorter than a byte.
+- `DekuRead` can use a compile-time bit count for big-endian `Msb0` enum
+  IDs declared with a literal `bits` value.
+- The `Msb0` integer writer uses `to_be_bytes` to write all complete bytes
+  together. `Writer::finalize` skips padding when no bits are pending.
+
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 
 ### Breaking Changes

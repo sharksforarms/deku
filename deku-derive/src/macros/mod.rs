@@ -875,9 +875,10 @@ pub(crate) fn lsb_run_guard(run: &[LsbRunField]) -> TokenStream {
 /// A little-endian `Lsb0` unsigned integer with literal or implicit width,
 /// or one bit of a `bool`.
 ///
-/// A literal `endian` or `bit_order` is settled here. Any other value is a
-/// `ctx` parameter, which can be either at run time: the field joins the run
-/// with a guard, and where the guard fails the run does the fields' own reads.
+/// A literal `endian` or `bit_order` is settled here. Any other path, such as
+/// a `ctx` parameter, can be either at run time: the field joins the run with
+/// a guard, and where the guard fails the run does the fields' own reads. A
+/// call or a block can change between fields, so it keeps its field out.
 #[cfg(feature = "bits")]
 fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
     if f.any_field_set_incompatible_with_bit_run()
@@ -895,7 +896,7 @@ fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
         "little" => {}
         "big" => return None,
         _ => {
-            let endian = gen_endian_from_str(endian).ok()?;
+            let endian = endian.parse::<syn::Path>().ok()?;
             guards.push(quote! { (#endian == ::#crate_::ctx::Endian::Little) });
         }
     }
@@ -903,7 +904,7 @@ fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
         "lsb" => {}
         "msb" => return None,
         _ => {
-            let order = gen_bit_order_from_str(order).ok()?;
+            let order = order.parse::<syn::Path>().ok()?;
             guards.push(quote! { (#order == ::#crate_::ctx::Order::Lsb0) });
         }
     }

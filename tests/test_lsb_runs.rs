@@ -3,6 +3,8 @@
 //! `seek_from_current = "0"` is the control: it keeps a field out of a run.
 #![cfg(all(feature = "alloc", feature = "bits"))]
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use deku::prelude::*;
 
 macro_rules! packed {
@@ -355,6 +357,38 @@ fn a_run_with_only_a_ctx_endian_reads_and_writes_as_its_fields_do() {
 }
 
 // A `u8` too wide for its bits is refused with the message of its own write.
+#[test]
+fn an_endian_expression_is_evaluated_for_each_field() {
+    use deku::ctx::Endian;
+
+    fn next_endian() -> Endian {
+        static BIG: AtomicBool = AtomicBool::new(false);
+        if BIG.fetch_xor(true, Ordering::Relaxed) {
+            Endian::Big
+        } else {
+            Endian::Little
+        }
+    }
+
+    #[derive(Debug, PartialEq, DekuRead)]
+    #[deku(endian = "next_endian()", bit_order = "lsb")]
+    struct Pair {
+        #[deku(bits = 16)]
+        first: u16,
+        #[deku(bits = 16)]
+        second: u16,
+    }
+
+    let (_, pair) = Pair::from_bytes((&[0x12, 0x34, 0x56, 0x78], 0)).unwrap();
+    assert_eq!(
+        pair,
+        Pair {
+            first: 0x3412,
+            second: 0x5678
+        }
+    );
+}
+
 #[test]
 fn a_byte_too_wide_for_its_bits_is_refused_as_outside_a_run() {
     let mut batched = Batched::from_bytes((&[0; 4], 0)).unwrap().1;

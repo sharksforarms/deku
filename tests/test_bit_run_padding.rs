@@ -99,8 +99,11 @@ fn a_byte_of_padding_reads_as_outside_a_run() {
     trailing!(Trailing,);
     trailing!(TrailingUnbatched, , assert = "true");
 
-    let (_, batched) = Trailing::from_reader((&mut Cursor::new([0x12]), 0)).unwrap();
-    let (_, plain) = TrailingUnbatched::from_reader((&mut Cursor::new([0x12]), 0)).unwrap();
+    let (batched_bits, batched) = Trailing::from_reader((&mut Cursor::new([0x12]), 0)).unwrap();
+    let (plain_bits, plain) =
+        TrailingUnbatched::from_reader((&mut Cursor::new([0x12]), 0)).unwrap();
+    assert_eq!(batched_bits, 16);
+    assert_eq!(plain_bits, 16);
     assert_eq!((batched.first, batched.second), (plain.first, plain.second));
 
     // `NoSeek` panics on a seek without `std`.

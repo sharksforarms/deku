@@ -234,3 +234,37 @@ fn test_seek_error_preserves_bits_read() {
     assert!(result.is_err());
     assert_eq!(reader.bits_read, bits_before);
 }
+
+#[cfg(feature = "bits")]
+#[test]
+fn test_seek_from_current_between_bits() {
+    #[derive(DekuRead, DekuWrite, Debug, PartialEq)]
+    struct Msb0 {
+        #[deku(bits = 4)]
+        first: u8,
+        #[deku(bits = 4, seek_from_current = "1")]
+        second: u8,
+    }
+    #[derive(DekuRead, DekuWrite, Debug, PartialEq)]
+    #[deku(bit_order = "lsb")]
+    struct Lsb0 {
+        #[deku(bits = 4)]
+        first: u8,
+        #[deku(bits = 4, seek_from_current = "1")]
+        second: u8,
+    }
+
+    let msb0 = Msb0 {
+        first: 1,
+        second: 4,
+    };
+    assert_eq!(Msb0::from_bytes((&hex!("1234"), 0)).unwrap().1, msb0);
+    assert_eq!(msb0.to_bytes().unwrap(), hex!("1004"));
+
+    let lsb0 = Lsb0 {
+        first: 1,
+        second: 4,
+    };
+    assert_eq!(Lsb0::from_bytes((&hex!("2143"), 0)).unwrap().1, lsb0);
+    assert_eq!(lsb0.to_bytes().unwrap(), hex!("0140"));
+}

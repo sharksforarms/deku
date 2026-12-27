@@ -40,6 +40,31 @@ pub struct Reader<R: Read + Seek> {
     pub leftover: Option<Leftover>,
     /// Amount of bits read during the use of [read_bits](Reader::read_bits) and [read_bytes](Reader::read_bytes)
     pub bits_read: usize,
+    #[cfg(feature = "bits")]
+    lsb0_end: Lsb0End,
+}
+
+/// Where the last `Lsb0` read that ended inside a byte stopped, counted in bits
+/// from the bottom of each byte. `leftover` does not say where in its byte it is,
+/// which a seek must know to keep its place.
+///
+/// An `Msb0` read of a later byte does not need to clear it, because it then
+/// names another byte.
+#[cfg(feature = "bits")]
+#[derive(Default)]
+struct Lsb0End(usize);
+
+#[cfg(feature = "bits")]
+impl Lsb0End {
+    /// The bits that `Lsb0` reads took from the bottom of `byte`.
+    fn taken_from(&self, byte: usize) -> usize {
+        if self.0 / 8 == byte { self.0 % 8 } else { 0 }
+    }
+
+    /// Records `bits` more bits taken from the bottom of `byte`.
+    fn take(&mut self, byte: usize, bits: usize) {
+        self.0 = byte * 8 + self.taken_from(byte) + bits;
+    }
 }
 
 impl<R: Read + Seek> Seek for Reader<R> {
@@ -70,6 +95,8 @@ impl<R: Read + Seek> Seek for Reader<R> {
                 }
             };
             let new_pos = self.inner.seek(pos)?;
+            #[cfg(feature = "bits")]
+            let lsb0_taken = core::mem::take(&mut self.lsb0_end).taken_from(self.bits_read / 8);
             // This will update to be on the current byte boundary. Note that this may need to be adjusted in case of leftover bits.
             self.bits_read = usize::try_from(new_pos)
                 .unwrap_or(usize::MAX)
@@ -86,7 +113,9 @@ impl<R: Read + Seek> Seek for Reader<R> {
                 // This will implicitly move the Cursor forward one byte again. So, same as before.
                 self.inner.read_exact(&mut read_byte)?;
 
-                *bits = (&read_byte.view_bits()[8 - len_leftover..]).into();
+                let end = 8 - lsb0_taken;
+                *bits = (&read_byte.view_bits()[end - len_leftover..end]).into();
+                self.lsb0_end.take(self.bits_read / 8, lsb0_taken);
                 self.bits_read += 8 - len_leftover;
             };
 
@@ -165,6 +194,8 @@ impl<R: Read + Seek> Reader<R> {
             inner,
             leftover: None,
             bits_read: 0,
+            #[cfg(feature = "bits")]
+            lsb0_end: Lsb0End::default(),
         }
     }
 
@@ -384,7 +415,8 @@ impl<R: Read + Seek> Reader<R> {
             0
         };
 
-        match dst.len().cmp(&previous_len) {
+        let dst_len = dst.len();
+        match dst_len.cmp(&previous_len) {
             Ordering::Less => {
                 let Some(Leftover::Bits(mut bits)) = leftover else {
                     unreachable!();
@@ -395,6 +427,7 @@ impl<R: Read + Seek> Reader<R> {
                         let used = bits.split_off(bits.len() - dst.len());
                         dst.copy_from_bitslice(used.as_bitslice());
                         self.leftover = Some(Leftover::Bits(bits));
+                        self.lsb0_end.take(self.bits_read / 8, dst.len());
                     }
                     Order::Msb0 => {
                         let used = bits.split_off(dst.len());
@@ -475,6 +508,7 @@ impl<R: Read + Seek> Reader<R> {
                         let len = used.len();
                         remainder.copy_from_bitslice(used.split_at_mut(len).0);
                         self.leftover = Some(Leftover::Bits(rest.into()));
+                        self.lsb0_end.take((self.bits_read + dst_len) / 8, len);
                     }
                     if let Some(Leftover::Bits(bits)) = leftover {
                         dst[end..].copy_from_bitslice(bits.as_bitslice());

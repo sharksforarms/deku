@@ -21,7 +21,7 @@
 
 use bolero::{ValueGenerator, check, produce};
 use deku::ctx::{BitSize, ByteSize, Endian, Limit, Order};
-use deku::no_std_io::Cursor;
+use deku::no_std_io::{Cursor, Seek, SeekFrom};
 use deku::prelude::*;
 
 // Each property runs for one second. `BOLERO_RANDOM_ITERATIONS` or
@@ -525,5 +525,77 @@ fn hash_maps_and_sets_round_trip() {
             assert_eq!(round_trip(&map, ctx, offset, count), map);
             let count = (SizeLimit::<u32>::from(set.len()), ctx);
             assert_eq!(round_trip(&set, ctx, offset, count), set);
+        });
+}
+
+/// The fields before and after a seek: the bits and the order of each.
+type SeekFields = [(usize, bool); 3];
+
+/// Reads two fields, seeks `skip` bytes forward, and reads one field. Returns the
+/// values, and the bits read without those skipped.
+fn read_around_seek(data: &[u8], fields: SeekFields, skip: usize) -> Option<([u8; 3], usize)> {
+    let mut cursor = Cursor::new(data);
+    let mut reader = Reader::new(&mut cursor);
+    let mut values = [0; 3];
+    for (index, (bits, lsb)) in fields.into_iter().enumerate() {
+        if index == 2 {
+            reader.seek(SeekFrom::Current(skip as i64)).ok()?;
+        }
+        let ctx = (Endian::Big, BitSize(bits), order(lsb));
+        values[index] = u8::from_reader_with_ctx(&mut reader, ctx).ok()?;
+    }
+    Some((values, reader.bits_read - skip * 8))
+}
+
+fn seek_fields() -> impl ValueGenerator<Output = SeekFields> {
+    let field = || (1usize..=8, produce::<bool>());
+    (field(), field(), field()).map_gen(|(a, b, c)| [a, b, c])
+}
+
+/// A seek from the current position keeps the place inside the byte: the field
+/// after it is the one in the input without the skipped bytes.
+#[test]
+fn seeks_from_current_keep_the_bit_offset() {
+    check!()
+        .with_generator((bytes(12), seek_fields(), 0usize..4))
+        .cloned()
+        .for_each(|(data, fields, skip)| {
+            let before = fields[0].0 + fields[1].0;
+            // The byte that the seek starts in, whose bits the first fields share.
+            let start = before / 8;
+            let Some((values, bits_read)) = read_around_seek(&data, fields, skip) else {
+                return;
+            };
+            let mut joined = data.clone();
+            joined.drain(start..start + skip);
+            let (after, joined_bits) = read_around_seek(&joined, fields, 0).unwrap();
+            assert_eq!(values[2], after[2]);
+            assert_eq!(bits_read, joined_bits);
+        });
+}
+
+/// What is written around a seek reads back, with no bits lost.
+#[test]
+fn writes_around_a_seek_read_back() {
+    check!()
+        .with_generator((produce::<[u8; 3]>(), seek_fields(), 1usize..4))
+        .cloned()
+        .for_each(|(values, fields, skip)| {
+            let mut out = Cursor::new(Vec::new());
+            let mut writer = Writer::new(&mut out);
+            let mut fitted = [0; 3];
+            for (index, (bits, lsb)) in fields.into_iter().enumerate() {
+                if index == 2 {
+                    let before = writer.stream_position().unwrap();
+                    let after = writer.seek(SeekFrom::Current(skip as i64)).unwrap();
+                    assert_eq!(after, before + skip as u64);
+                }
+                fitted[index] = values[index].fit(bits);
+                let ctx = (Endian::Big, BitSize(bits), order(lsb));
+                fitted[index].to_writer(&mut writer, ctx).unwrap();
+            }
+            writer.finalize().unwrap();
+            let (back, _) = read_around_seek(&out.into_inner(), fields, skip).unwrap();
+            assert_eq!(back, fitted);
         });
 }

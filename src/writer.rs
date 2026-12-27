@@ -136,13 +136,9 @@ impl<W: Write + Seek> Seek for Writer<W> {
         #[cfg(feature = "logging")]
         log::trace!("seek: {pos:?}");
 
-        // clear leftover if the position changes
         #[cfg(feature = "bits")]
-        if pos != SeekFrom::Current(0) {
-            self.leftover.0.clear();
-            self.leftover.1 = Order::Msb0;
-            self.split = None;
-            self.leftover_moved_at = usize::MAX;
+        if pos != SeekFrom::Current(0) && !self.is_aligned() {
+            return self.seek_inside_a_byte(pos);
         }
 
         self.inner.seek(pos)
@@ -163,6 +159,27 @@ impl<W: Write + Seek> Writer<W> {
             leftover_moved_at: usize::MAX,
             bits_written: 0,
         }
+    }
+
+    /// Seeks where bits wait to be written: writes their byte with its free bits
+    /// as zero, then seeks. As in the reader, a seek from the current position
+    /// keeps the place inside the byte, and any other seek goes to its start.
+    #[cfg(feature = "bits")]
+    #[cold]
+    #[inline(never)]
+    fn seek_inside_a_byte(&mut self, pos: SeekFrom) -> no_std_io::io::Result<u64> {
+        let (len, order) = (self.leftover.0.len(), self.leftover.1);
+        let split = self.split;
+        self.finalize()?;
+
+        let SeekFrom::Current(offset) = pos else {
+            return self.inner.seek(pos);
+        };
+        // The write of the byte went one byte forward.
+        let position = self.inner.seek(SeekFrom::Current(offset - 1))?;
+        self.leftover = (BoundedBitVec::from_msb0_byte(0, len), order);
+        self.split = split.map(|split| SplitByte { byte: 0, ..split });
+        Ok(position)
     }
 
     /// Return the unused bits

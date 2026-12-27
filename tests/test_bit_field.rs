@@ -5,6 +5,9 @@
 //! `bit_field` fields must read and write exactly what the same struct without
 //! them does.
 
+#[path = "test_common/requests.rs"]
+pub mod requests;
+
 use deku::prelude::*;
 
 /// 1-bit flag, the shape bit-packed headers are full of. Endianness comes from
@@ -108,6 +111,12 @@ macro_rules! header {
 // Same fields, once batched and once not, so the two can be compared directly.
 header!(Batched, bit_field);
 header!(Plain);
+
+#[test]
+fn bit_fields_share_one_write_with_the_surrounding_fields() {
+    let (_, header) = Batched::from_bytes((&[0; 6], 0)).unwrap();
+    requests::assert_write_requests(&header, &[6]);
+}
 
 /// Every bit pattern of the 6-octet header, sampled across the whole space, must
 /// decode the same batched and not, and re-encode to the input.

@@ -3,6 +3,9 @@
 //! outside a run: dropped on the way in, and zero on the way out.
 #![cfg(all(feature = "alloc", feature = "bits"))]
 
+#[path = "test_common/requests.rs"]
+pub mod requests;
+
 use deku::prelude::*;
 
 macro_rules! padded {
@@ -34,6 +37,12 @@ fn wire(len: usize, seed: u32) -> Vec<u8> {
             (x >> 24) as u8
         })
         .collect()
+}
+
+#[test]
+fn aligned_padding_is_part_of_the_same_read_and_write() {
+    let header = requests::assert_read_requests::<Batched>(&[0xff; 4], &[4]);
+    requests::assert_write_requests(&header, &[4]);
 }
 
 #[test]

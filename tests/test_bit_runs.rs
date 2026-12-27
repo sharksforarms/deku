@@ -5,6 +5,9 @@
 //! field from a run while being a no-op.
 #![cfg(all(feature = "alloc", feature = "bits"))]
 
+#[path = "test_common/requests.rs"]
+pub mod requests;
+
 use deku::prelude::*;
 
 /// A bit-packed header: 5 fields, 48 bits. Declared twice from one definition so
@@ -69,7 +72,7 @@ fn batched_matches_unbatched() {
 #[test]
 fn known_wire_yields_hand_computed_fields() {
     let data = [0xABu8, 0xCD, 0xEF, 0x12, 0x34, 0x56];
-    let (_, h) = Batched::from_bytes((&data, 0)).unwrap();
+    let h = requests::assert_read_requests::<Batched>(&data, &[6]);
     assert_eq!(
         h,
         Batched {
@@ -80,6 +83,7 @@ fn known_wire_yields_hand_computed_fields() {
             length: 13398,
         }
     );
+    requests::assert_write_requests(&h, &[6]);
     assert_eq!(h.to_bytes().unwrap(), data);
 }
 
@@ -804,6 +808,12 @@ struct AfterANibble {
     form: WordForm,
     #[deku(bits = 4)]
     tail: u8,
+}
+
+#[test]
+fn aligned_word_uses_one_read_and_write() {
+    let word = requests::assert_read_requests::<WordForm>(&[0x12, 0x34, 0x56, 0x78], &[4]);
+    requests::assert_write_requests(&word, &[4]);
 }
 
 #[test]

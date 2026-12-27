@@ -5,6 +5,9 @@
 
 #![cfg(all(feature = "alloc", feature = "bits"))]
 
+#[path = "test_common/requests.rs"]
+pub mod requests;
+
 use deku::ctx::{Endian, Order};
 use deku::no_std_io::Cursor;
 use deku::prelude::*;
@@ -83,7 +86,7 @@ fn byte_aligned_array() {
     }
 
     let data = wire(8, 7);
-    let (_, a) = Addresses::from_bytes((&data, 0)).unwrap();
+    let a = requests::assert_read_requests::<Addresses>(&data, &[4, 4]);
     assert_eq!(a.source, generic_array::<4>(&data, 0).unwrap());
     assert_eq!(a.destination, generic_array::<4>(&data[4..], 0).unwrap());
     assert_eq!(a.to_bytes().unwrap(), data);

@@ -5,6 +5,9 @@
 //! field from a run while being a no-op.
 #![cfg(feature = "alloc")]
 
+#[path = "test_common/requests.rs"]
+pub mod requests;
+
 use deku::ctx::Endian;
 use deku::prelude::*;
 
@@ -41,29 +44,10 @@ const HEADER_BYTES: usize = 1 + 2 + 4 + 8 + 1 + 16;
 
 #[test]
 fn aligned_byte_run_requests_the_entire_header_in_one_read() {
-    use deku::no_std_io::{Cursor, Read};
-    use deku::noseek::NoSeek;
-
-    #[derive(Default)]
-    struct RecordingReader {
-        input: Cursor<[u8; HEADER_BYTES]>,
-        requests: Vec<usize>,
-    }
-
-    impl Read for RecordingReader {
-        fn read(&mut self, buf: &mut [u8]) -> deku::no_std_io::Result<usize> {
-            self.requests.push(buf.len());
-            self.input.read(buf)
-        }
-    }
-
-    let mut batched = NoSeek::new(RecordingReader::default());
-    BigBatched::from_reader((&mut batched, 0)).unwrap();
-    assert_eq!(batched.get_ref().requests, [HEADER_BYTES]);
-
-    let mut plain = NoSeek::new(RecordingReader::default());
-    BigUnbatched::from_reader((&mut plain, 0)).unwrap();
-    assert_eq!(plain.get_ref().requests, [1, 2, 4, 8, 1, 16]);
+    let data = [0; HEADER_BYTES];
+    requests::assert_read_requests::<BigBatched>(&data, &[HEADER_BYTES]);
+    requests::assert_read_requests::<LittleBatched>(&data, &[HEADER_BYTES]);
+    requests::assert_read_requests::<BigUnbatched>(&data, &[1, 2, 4, 8, 1, 16]);
 }
 
 /// Deterministic pseudo-random bytes, so a failure is reproducible.
@@ -211,7 +195,7 @@ struct MixedOrder {
 #[test]
 fn a_field_of_another_byte_order_splits_the_run() {
     let data = [0x00, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x04];
-    let (_, mixed) = MixedOrder::from_bytes((&data, 0)).unwrap();
+    let mixed = requests::assert_read_requests::<MixedOrder>(&data, &[4, 2, 2]);
     assert_eq!(
         mixed,
         MixedOrder {
@@ -280,9 +264,9 @@ enum Message {
 #[test]
 fn the_fields_of_an_enum_variant_form_a_run() {
     let data = [1, 0xff, 0xff, 0xff, 0xfe, 0, 0, 0, 3];
-    let (_, point) = Message::from_bytes((&data, 0)).unwrap();
+    let point = requests::assert_read_requests::<Message>(&data, &[1, 8]);
     assert_eq!(point, Message::Point { x: -2, y: 3 });
-    let (_, pair) = Message::from_bytes((&[2, 0, 5, 0, 6][..], 0)).unwrap();
+    let pair = requests::assert_read_requests::<Message>(&[2, 0, 5, 0, 6], &[1, 4]);
     assert_eq!(pair, Message::Pair(5, 6));
     assert_eq!(pair.to_bytes().unwrap(), [2, 0, 5, 0, 6]);
 }

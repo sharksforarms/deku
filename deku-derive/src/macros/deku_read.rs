@@ -682,7 +682,8 @@ fn emit_lsb_run_read(
         let (#(#internals,)*) = if __deku_reader.leftover.is_none() {
             let mut __deku_lsb_bytes = [0u8; 8];
             __deku_reader.read_bytes_const_into::<#bytes>(
-                (&mut __deku_lsb_bytes[..#bytes]).try_into().expect("a run of whole bytes"),
+                ::core::convert::TryInto::try_into(&mut __deku_lsb_bytes[..#bytes])
+                    .expect("a run of whole bytes"),
                 ::#crate_::ctx::Order::Lsb0,
             )?;
             let #run_ident = u64::from_le_bytes(__deku_lsb_bytes);

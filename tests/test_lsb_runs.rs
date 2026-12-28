@@ -6,7 +6,7 @@
 #[path = "test_common/requests.rs"]
 pub mod requests;
 
-use deku::no_std_io::{self, ErrorKind, Read, Seek};
+use deku::no_std_io::{self, ErrorKind, Read, Seek, Write};
 use deku::noseek::NoSeek;
 use deku::prelude::*;
 
@@ -357,4 +357,55 @@ fn a_partial_read_counts_bytes_after_replacing_the_slice() {
     ));
     assert_eq!(reader.bits_read, 8);
     assert_eq!(reader.stream_position().unwrap(), 1);
+}
+
+impl<T: Write> Write for ShortIo<T> {
+    fn write(&mut self, buf: &[u8]) -> no_std_io::Result<usize> {
+        self.transfer()?;
+        self.inner.write(&buf[..1])
+    }
+
+    fn flush(&mut self) -> no_std_io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn a_partial_write_counts_bytes_before_an_io_error() {
+    let mut output = NoSeek::new(ShortIo {
+        calls: 0,
+        inner: Vec::new(),
+    });
+    let mut writer = Writer::new(&mut output);
+    let pair = Pair { a: 1, b: 2 };
+    assert_eq!(
+        pair.to_writer(&mut writer, ()),
+        Err(DekuError::Io(ErrorKind::Other))
+    );
+    assert_eq!(writer.bits_written, 8);
+    assert_eq!(writer.stream_position().unwrap(), 1);
+
+    Pair { a: 3, b: 4 }.to_writer(&mut writer, ()).unwrap();
+    assert_eq!(writer.bits_written, 24);
+    assert_eq!(writer.stream_position().unwrap(), 3);
+    assert_eq!(output.get_ref().inner, [1, 3, 4]);
+}
+
+#[test]
+fn a_partial_write_counts_bytes_before_write_zero() {
+    let mut buf = [0xee];
+    let mut writer = Writer::new(deku::writer::SliceWriter::new(&mut buf));
+    let pair = Pair { a: 1, b: 2 };
+    assert_eq!(
+        pair.to_writer(&mut writer, ()),
+        Err(DekuError::Io(ErrorKind::WriteZero))
+    );
+    assert_eq!(writer.bits_written, 8);
+    assert_eq!(writer.stream_position().unwrap(), 1);
+    assert_eq!(buf, [1]);
+}
+
+#[test]
+fn an_aligned_pair_is_written_in_one_request() {
+    requests::assert_write_requests(&Pair { a: 1, b: 2 }, &[2]);
 }

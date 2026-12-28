@@ -475,6 +475,50 @@ impl<W: Write + Seek> Writer<W> {
         self.leftover.0.is_empty()
     }
 
+    /// Write an aligned Lsb0 run. Track individual writes because `write_all`
+    /// does not report how many bytes were written before an error.
+    #[cfg(feature = "bits")]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn write_lsb_run(&mut self, buf: &[u8]) -> Result<(), DekuError> {
+        debug_assert!(self.is_aligned());
+        #[cfg(feature = "logging")]
+        log::trace!("writing {} bytes", buf.len());
+
+        let result = self.inner.write(buf);
+        if matches!(result, Ok(n) if n == buf.len()) {
+            self.bits_written += buf.len() * 8;
+            return Ok(());
+        }
+        self.finish_lsb_run(buf, result)
+    }
+
+    #[cfg(feature = "bits")]
+    #[cold]
+    fn finish_lsb_run(
+        &mut self,
+        mut buf: &[u8],
+        mut result: no_std_io::io::Result<usize>,
+    ) -> Result<(), DekuError> {
+        use no_std_io::io::ErrorKind;
+
+        loop {
+            match result {
+                Ok(0) => return Err(DekuError::Io(ErrorKind::WriteZero)),
+                Ok(n) => {
+                    self.bits_written += n * 8;
+                    buf = &buf[n..];
+                    if buf.is_empty() {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(DekuError::Io(e.kind())),
+            }
+            result = self.inner.write(buf);
+        }
+    }
+
     /// Write `buf` into `Writer`
     // The following inline(always) helps performance significantly
     #[inline(always)]
@@ -774,15 +818,6 @@ impl<'a> SliceWriter<'a> {
 impl no_std_io::io::Write for SliceWriter<'_> {
     #[inline(always)]
     fn write(&mut self, buf: &[u8]) -> no_std_io::io::Result<usize> {
-        let start = self.position.min(self.bytes.len() as u64) as usize;
-        let length = buf.len().min(self.bytes.len() - start);
-        self.bytes[start..start + length].copy_from_slice(&buf[..length]);
-        self.position += length as u64;
-        Ok(length)
-    }
-
-    #[inline(always)]
-    fn write_all(&mut self, buf: &[u8]) -> no_std_io::io::Result<()> {
         match usize::try_from(self.position)
             .ok()
             .and_then(|start| self.bytes.get_mut(start..))
@@ -791,10 +826,18 @@ impl no_std_io::io::Write for SliceWriter<'_> {
             Some(slot) => {
                 slot.copy_from_slice(buf);
                 self.position += buf.len() as u64;
-                Ok(())
+                Ok(buf.len())
             }
-            // As `Cursor` does, a write that does not fit fills what it can.
-            None => self.write_all_cut(buf),
+            None => Ok(self.write_cut(buf)),
+        }
+    }
+
+    #[inline(always)]
+    fn write_all(&mut self, buf: &[u8]) -> no_std_io::io::Result<()> {
+        if self.write(buf)? == buf.len() {
+            Ok(())
+        } else {
+            Err(no_std_io::io::ErrorKind::WriteZero.into())
         }
     }
 
@@ -805,18 +848,14 @@ impl no_std_io::io::Write for SliceWriter<'_> {
 }
 
 impl SliceWriter<'_> {
-    /// The rest of [`write_all`](no_std_io::io::Write::write_all) where `buf`
-    /// does not fit: what fits is written, then the error `Cursor` gives.
+    /// Like `Cursor`, fill what fits without moving a position past the end.
     #[cold]
-    fn write_all_cut(&mut self, buf: &[u8]) -> no_std_io::io::Result<()> {
-        use no_std_io::io::Write;
-        // An empty write succeeds even after seeking beyond the slice.
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let written = self.write(buf)?;
-        debug_assert!(written < buf.len());
-        Err(no_std_io::io::ErrorKind::WriteZero.into())
+    fn write_cut(&mut self, buf: &[u8]) -> usize {
+        let start = self.position.min(self.bytes.len() as u64) as usize;
+        let length = buf.len().min(self.bytes.len() - start);
+        self.bytes[start..start + length].copy_from_slice(&buf[..length]);
+        self.position += length as u64;
+        length
     }
 }
 

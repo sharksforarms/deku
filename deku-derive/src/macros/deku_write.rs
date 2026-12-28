@@ -612,7 +612,7 @@ fn emit_lsb_run_write(
         if __deku_writer.is_aligned() #fits {
             #checks
             let __deku_lsb_run: u64 = #(#terms)|*;
-            __deku_writer.write_bytes(&__deku_lsb_run.to_le_bytes()[..#bytes])?;
+            __deku_writer.write_lsb_run(&__deku_lsb_run.to_le_bytes()[..#bytes])?;
         } else {
             #fallback
         }

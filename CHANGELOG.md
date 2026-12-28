@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.21.1](https://github.com/sharksforarms/deku/compare/deku-v0.21.0...deku-v0.21.1) - 2026-12-28
+
+### Other
+
+- keep one benchmark comment and publish a PR artifact ([#723](https://github.com/sharksforarms/deku/pull/723))
+- read bit runs and byte runs with fewer calls ([#698](https://github.com/sharksforarms/deku/pull/698))
+- Fix `assert_eq` and `assert` on a `temp` field when writing ([#717](https://github.com/sharksforarms/deku/pull/717))
+- Fix HashSet test lints and refresh stable and beta trybuild snapshots ([#718](https://github.com/sharksforarms/deku/pull/718))
+
 ### Fixed
 
 - Allow `assert` and `assert_eq` on a `temp` field with a `temp_value`, and

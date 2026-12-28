@@ -14,7 +14,7 @@ fn a_vec_inside_a_byte_reads_as_an_array() {
         #[deku(count = "2")]
         rest: Vec<u8>,
     }
-    #[derive(Debug, PartialEq, DekuRead)]
+    #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
     #[deku(bit_order = "lsb")]
     struct Lsb0 {
         #[deku(bits = 4)]
@@ -35,6 +35,7 @@ fn a_vec_inside_a_byte_reads_as_an_array() {
         rest: vec![0x7b, 0x9c],
     };
     assert_eq!(Lsb0::from_bytes((&hex!("b5c729"), 0)).unwrap().1, lsb0);
+    assert_eq!(lsb0.to_bytes().unwrap(), hex!("b5c709"));
 }
 
 #[cfg(feature = "bits")]

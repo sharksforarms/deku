@@ -122,11 +122,6 @@ pub struct Writer<W: Write + Seek> {
     /// refuse a pending `Lsb0` byte, so they do not need to look at this field.
     #[cfg(feature = "bits")]
     split: Option<SplitByte>,
-    /// The `bits_written` at which `write_bytes_order` last moved the leftover
-    /// after whole bytes, or `usize::MAX`. While this is equal to `bits_written`, a
-    /// change of bit order does not split the byte.
-    #[cfg(feature = "bits")]
-    leftover_moved_at: usize,
     /// Total bits written
     pub bits_written: usize,
 }
@@ -155,8 +150,6 @@ impl<W: Write + Seek> Writer<W> {
             leftover: (BoundedBitVec::new(), Order::Msb0),
             #[cfg(feature = "bits")]
             split: None,
-            #[cfg(feature = "bits")]
-            leftover_moved_at: usize::MAX,
             bits_written: 0,
         }
     }
@@ -523,8 +516,7 @@ impl<W: Write + Seek> Writer<W> {
         order: Order,
     ) -> Result<(), DekuError> {
         let order_changes = self.leftover.1 != order && !self.leftover.0.is_empty();
-        let leftover_moved = self.leftover_moved_at == self.bits_written;
-        if self.split.is_some() || (order_changes && !leftover_moved) {
+        if self.split.is_some() || order_changes {
             return self.write_bits_split(bits, order);
         }
 
@@ -545,8 +537,6 @@ impl<W: Write + Seek> Writer<W> {
         // every reader of the flag can take an empty leftover as `Msb0`.
         if self.leftover.0.is_empty() {
             self.leftover.1 = Order::Msb0;
-        } else if leftover_moved {
-            self.leftover_moved_at = self.bits_written;
         }
 
         result
@@ -644,25 +634,27 @@ impl<W: Write + Seek> Writer<W> {
         Ok(())
     }
 
-    /// Writes the whole bytes of an `Lsb0` integer.
-    ///
-    /// After `Lsb0` bits that end inside a byte, `buf` goes before those bits, as
-    /// it always has. The reader does not read this back.
+    /// Writes the bytes of an integer. Inside a byte, each byte is written as 8
+    /// bits in `order`, as the reader reads them.
     #[inline(always)]
     pub(crate) fn write_bytes_order(&mut self, buf: &[u8], order: Order) -> Result<(), DekuError> {
         #[cfg(feature = "bits")]
-        if order == Order::Lsb0
-            && self.leftover.1 == Order::Lsb0
-            && !self.leftover.0.is_empty()
-            && self.split.is_none()
-        {
-            self.write_bits_order_lsb_msb(BitSlice::from_slice(buf), Order::Msb0)?;
-            self.leftover_moved_at = self.bits_written;
-            return Ok(());
+        if order == Order::Lsb0 && !self.is_aligned() {
+            return self.write_bytes_lsb0_inside_a_byte(buf);
         }
         #[cfg(not(feature = "bits"))]
         let _ = order;
         self.write_bytes(buf)
+    }
+
+    #[cfg(feature = "bits")]
+    #[cold]
+    #[inline(never)]
+    fn write_bytes_lsb0_inside_a_byte(&mut self, buf: &[u8]) -> Result<(), DekuError> {
+        for byte in buf {
+            self.write_bits_order(BitSlice::from_element(byte), Order::Lsb0)?;
+        }
+        Ok(())
     }
 
     /// Write all remaining bits into `Writer`, adding empty bits to the end so that we can write

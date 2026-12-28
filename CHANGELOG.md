@@ -25,6 +25,9 @@
 - `Writer`: a seek with bits waiting to be written now writes them first, with the
   rest of their byte as zero, and a seek from the current position keeps the
   place in the byte. Before, the seek dropped the bits
+- A `count` that is larger than the input can hold now fails with `Incomplete` for
+  each `Vec`, `HashMap` and `HashSet`. Before, a read could panic or abort,
+  because it reserved memory for the whole `count` first
 
 ### Other
 

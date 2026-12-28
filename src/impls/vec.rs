@@ -5,6 +5,7 @@ use no_std_io::io::{Read, Seek, SeekFrom, Write};
 use alloc::vec::Vec;
 
 use crate::error::NeedSize;
+use crate::impls::initial_capacity;
 use crate::reader::Reader;
 use crate::writer::Writer;
 use crate::{DekuError, DekuWriter};
@@ -50,7 +51,7 @@ fn read_count_of_primitive<T, const N: usize, R: Read + Seek>(
     count: usize,
     from_bytes: impl Fn([u8; N]) -> T,
 ) -> Result<Vec<T>, DekuError> {
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(initial_capacity::<T>(count));
     let mut buf = [0u8; COUNT_CHUNK_BYTES];
     while values.len() < count {
         let elements = (count - values.len()).min(COUNT_CHUNK_BYTES / N);
@@ -155,7 +156,7 @@ where
         return Ok(Vec::new());
     }
 
-    let mut res = capacity.map_or_else(Vec::new, Vec::with_capacity);
+    let mut res = Vec::with_capacity(initial_capacity::<T>(capacity.unwrap_or(0)));
 
     let start_read = reader.bits_read;
 
@@ -187,7 +188,7 @@ where
         return Ok(Vec::new());
     }
 
-    let mut res = capacity.map_or_else(Vec::new, Vec::with_capacity);
+    let mut res = Vec::with_capacity(initial_capacity::<T>(capacity.unwrap_or(0)));
     loop {
         if reader.try_end()? {
             break;

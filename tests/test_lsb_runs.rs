@@ -140,7 +140,7 @@ fn a_run_off_a_byte_boundary_reads_through_its_fields() {
     }
 }
 
-/// A run that would end inside a byte gives up its last fields.
+/// Four uneven fields that together fill exactly three bytes.
 #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
 #[deku(endian = "little", bit_order = "lsb")]
 struct Uneven {
@@ -408,4 +408,26 @@ fn a_partial_write_counts_bytes_before_write_zero() {
 #[test]
 fn an_aligned_pair_is_written_in_one_request() {
     requests::assert_write_requests(&Pair { a: 1, b: 2 }, &[2]);
+}
+
+/// The last seven bits must stay outside the two-byte run.
+#[derive(Debug, DekuRead, DekuWrite)]
+#[deku(endian = "little", bit_order = "lsb")]
+struct Trimmed {
+    #[deku(bits = 5)]
+    a: u8,
+    #[deku(bits = 11)]
+    b: u16,
+    #[deku(bits = 3)]
+    c: u8,
+    #[deku(bits = 4)]
+    d: u8,
+}
+
+#[test]
+fn a_run_leaves_a_partial_byte_to_the_trailing_fields() {
+    let data = [0x21, 0, 0x5b];
+    let value = requests::assert_read_requests::<Trimmed>(&data, &[2, 1]);
+    assert_eq!((value.a, value.b, value.c, value.d), (1, 1, 3, 11));
+    assert_eq!(value.to_bytes().unwrap(), data);
 }

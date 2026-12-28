@@ -3,6 +3,11 @@
 //! `seek_from_current = "0"` is the control: it keeps a field out of a run.
 #![cfg(all(feature = "alloc", feature = "bits"))]
 
+#[path = "test_common/requests.rs"]
+pub mod requests;
+
+use deku::no_std_io::{self, ErrorKind, Read, Seek};
+use deku::noseek::NoSeek;
 use deku::prelude::*;
 
 macro_rules! packed {
@@ -259,7 +264,7 @@ fn a_late_width_error_preserves_earlier_writes_and_errors() {
     let pair = Pair { a: 1, b: 256 };
     assert_eq!(
         pair.to_slice(&mut []),
-        Err(DekuError::Io(deku::no_std_io::ErrorKind::WriteZero))
+        Err(DekuError::Io(ErrorKind::WriteZero))
     );
     let mut buf = [0xee];
     assert!(matches!(
@@ -267,4 +272,89 @@ fn a_late_width_error_preserves_earlier_writes_and_errors() {
         Err(DekuError::InvalidParam(_))
     ));
     assert_eq!(buf, [1]);
+}
+
+struct ShortIo<T> {
+    calls: usize,
+    inner: T,
+}
+
+impl<T> ShortIo<T> {
+    fn transfer(&mut self) -> no_std_io::Result<()> {
+        self.calls += 1;
+        match self.calls {
+            2 => Err(ErrorKind::Interrupted.into()),
+            3 => Err(ErrorKind::Other.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl<T: Read> Read for ShortIo<T> {
+    fn read(&mut self, buf: &mut [u8]) -> no_std_io::Result<usize> {
+        self.transfer()?;
+        self.inner.read(&mut buf[..1])
+    }
+}
+
+#[test]
+fn a_partial_read_counts_bytes_before_an_io_error() {
+    let mut reader = Reader::new(NoSeek::new(ShortIo {
+        calls: 0,
+        inner: &[1, 2, 3][..],
+    }));
+    assert_eq!(
+        Pair::from_reader_with_ctx(&mut reader, ()).unwrap_err(),
+        DekuError::Io(ErrorKind::Other)
+    );
+    assert_eq!(reader.bits_read, 8);
+    assert_eq!(reader.stream_position().unwrap(), 1);
+
+    let next = Pair::from_reader_with_ctx(&mut reader, ()).unwrap();
+    assert_eq!((next.a, next.b), (2, 3));
+    assert_eq!(reader.bits_read, 24);
+    assert_eq!(reader.stream_position().unwrap(), 3);
+}
+
+#[test]
+fn a_partial_read_counts_bytes_before_eof() {
+    let mut reader = Reader::new(NoSeek::new(&[1][..]));
+    assert!(matches!(
+        Pair::from_reader_with_ctx(&mut reader, ()),
+        Err(DekuError::Incomplete(_))
+    ));
+    assert_eq!(reader.bits_read, 8);
+    assert_eq!(reader.stream_position().unwrap(), 1);
+}
+
+#[test]
+fn an_aligned_pair_is_read_in_one_request() {
+    let pair = requests::assert_read_requests::<Pair>(&[1, 2], &[2]);
+    assert_eq!((pair.a, pair.b), (1, 2));
+}
+
+#[test]
+fn a_slice_cursor_counts_only_bytes_consumed_after_a_seek() {
+    let mut cursor = no_std_io::Cursor::new(&[0, 1, 2][..]);
+    let mut reader = Reader::from_slice_cursor(&mut cursor);
+    reader.seek(no_std_io::SeekFrom::Start(2)).unwrap();
+    assert!(matches!(
+        Pair::from_reader_with_ctx(&mut reader, ()),
+        Err(DekuError::Incomplete(_))
+    ));
+    assert_eq!(reader.bits_read, 24);
+    assert_eq!(reader.stream_position().unwrap(), 3);
+}
+
+#[test]
+fn a_partial_read_counts_bytes_after_replacing_the_slice() {
+    let mut cursor = no_std_io::Cursor::new(&[1, 2][..]);
+    let mut reader = Reader::from_slice_cursor(&mut cursor);
+    *reader.as_mut().get_mut() = &[1];
+    assert!(matches!(
+        Pair::from_reader_with_ctx(&mut reader, ()),
+        Err(DekuError::Incomplete(_))
+    ));
+    assert_eq!(reader.bits_read, 8);
+    assert_eq!(reader.stream_position().unwrap(), 1);
 }

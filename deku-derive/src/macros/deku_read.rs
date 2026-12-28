@@ -129,7 +129,7 @@ fn emit_struct(input: &DekuData) -> Result<TokenStream, syn::Error> {
             use core::convert::TryFrom;
             use ::#crate_::DekuReader as _;
             let mut __deku_cursor = #crate_::no_std_io::Cursor::new(__deku_input.0);
-            let mut __deku_reader = &mut ::#crate_::reader::Reader::new(&mut __deku_cursor);
+            let mut __deku_reader = &mut ::#crate_::reader::Reader::from_slice_cursor(&mut __deku_cursor);
             if __deku_input.1 != 0 {
                 __deku_reader.skip_bits(__deku_input.1, ::#crate_::ctx::Order::default())?;
             }
@@ -422,7 +422,7 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
             use core::convert::TryFrom;
             use ::#crate_::DekuReader as _;
             let mut __deku_cursor = #crate_::no_std_io::Cursor::new(__deku_input.0);
-            let mut __deku_reader = &mut ::#crate_::reader::Reader::new(&mut __deku_cursor);
+            let mut __deku_reader = &mut ::#crate_::reader::Reader::from_slice_cursor(&mut __deku_cursor);
             if __deku_input.1 != 0 {
                 __deku_reader.skip_bits(__deku_input.1, ::#crate_::ctx::Order::default())?;
             }
@@ -688,11 +688,7 @@ fn emit_lsb_run_read(
     let read = quote! {
         let (#(#internals,)*) = if __deku_reader.leftover.is_none() {
             let mut __deku_lsb_bytes = [0u8; 8];
-            __deku_reader.read_bytes_const_into::<#bytes>(
-                ::core::convert::TryInto::try_into(&mut __deku_lsb_bytes[..#bytes])
-                    .expect("a run of whole bytes"),
-                ::#crate_::ctx::Order::Lsb0,
-            )?;
+            __deku_reader.read_lsb_run(&mut __deku_lsb_bytes[..#bytes])?;
             let #run_ident = u64::from_le_bytes(__deku_lsb_bytes);
             #extracts
             #assertions

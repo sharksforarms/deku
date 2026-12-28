@@ -36,6 +36,8 @@ pub enum Leftover {
 /// Reader to use with `from_reader_with_ctx`
 pub struct Reader<R: Read + Seek> {
     inner: R,
+    #[cfg(feature = "bits")]
+    slice_cursor: bool,
     /// bits stored from previous reads that didn't read to the end of a byte size
     pub leftover: Option<Leftover>,
     /// Amount of bits read during the use of [read_bits](Reader::read_bits) and [read_bytes](Reader::read_bytes)
@@ -157,12 +159,27 @@ macro_rules! narrow_read {
 #[cfg(feature = "bits")]
 const NARROW_BITS: usize = 56;
 
+impl<'a, 'b> Reader<&'a mut no_std_io::io::Cursor<&'b [u8]>> {
+    /// A slice cursor has a cheap, reliable position even on short reads.
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_slice_cursor(inner: &'a mut no_std_io::io::Cursor<&'b [u8]>) -> Self {
+        Self {
+            #[cfg(feature = "bits")]
+            slice_cursor: true,
+            ..Self::new(inner)
+        }
+    }
+}
+
 impl<R: Read + Seek> Reader<R> {
     /// Create a new `Reader`
     #[inline]
     pub fn new(inner: R) -> Self {
         Self {
             inner,
+            #[cfg(feature = "bits")]
+            slice_cursor: false,
             leftover: None,
             bits_read: 0,
         }
@@ -637,6 +654,59 @@ impl<R: Read + Seek> Reader<R> {
         let mut vec = BitVec::repeat(false, amt);
         self.read_bits_into(vec.as_mut_bitslice(), order)?;
         Ok(Some(vec))
+    }
+
+    /// Fill an aligned Lsb0 run. Unlike `read_exact`, individual reads expose
+    /// progress if the stream ends or fails partway through the run.
+    #[cfg(feature = "bits")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn read_lsb_run(&mut self, mut buf: &mut [u8]) -> Result<(), DekuError> {
+        debug_assert!(self.leftover.is_none());
+        let bits = buf.len() * 8;
+        if self.slice_cursor {
+            let start = self
+                .inner
+                .stream_position()
+                .map_err(|e| DekuError::Io(e.kind()))?;
+            if let Err(e) = self.inner.read_exact(buf) {
+                let end = self
+                    .inner
+                    .stream_position()
+                    .map_err(|e| DekuError::Io(e.kind()))?;
+                if e.kind() != ErrorKind::UnexpectedEof {
+                    return Err(DekuError::Io(e.kind()));
+                }
+                // Some Cursor implementations leave the position unchanged
+                // on EOF. Consume the available prefix in that case.
+                let consumed = if end > start {
+                    (end - start) as usize
+                } else {
+                    self.inner.read(buf).map_err(|e| DekuError::Io(e.kind()))?
+                };
+                self.bits_read += consumed * 8;
+                return Err(DekuError::Incomplete(NeedSize::new(bits)));
+            }
+            self.bits_read += bits;
+            return Ok(());
+        }
+        while !buf.is_empty() {
+            match self.inner.read(buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.bits_read += n * 8;
+                    buf = &mut buf[n..];
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(DekuError::Io(e.kind())),
+            }
+        }
+        if buf.is_empty() {
+            Ok(())
+        } else {
+            Err(DekuError::Incomplete(NeedSize::new(bits)))
+        }
     }
 
     /// Attempt to read bytes from `Reader`. This will return `ReaderRet::Bytes` with a valid

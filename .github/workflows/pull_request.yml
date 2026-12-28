@@ -15,6 +15,9 @@ jobs:
   runCallgrindBenchmark:
     name: Benchmark (${{ matrix.bench }})
     runs-on: ubuntu-latest
+    # The compare action publishes a PR comment. Fork PR tokens are read-only,
+    # so do not start benchmark code that cannot publish its report safely.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       pull-requests: write
@@ -44,40 +47,76 @@ jobs:
     name: Update benchmark comment and artifact
     runs-on: ubuntu-latest
     needs: runCallgrindBenchmark
+    if: github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       issues: write
+      pull-requests: write
     steps:
       - name: Keep one current benchmark comment and assemble report
+        id: report
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
+            const eventHead = context.payload.pull_request.head.sha;
+            const liveHead = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data.head.sha;
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number, per_page: 100,
             });
             const names = ['deku_callgrind', 'bebits_callgrind', 'protocol_pipeline_callgrind'];
-            const candidates = comments.filter(c =>
-              c.user?.type === 'Bot' && names.every(name => c.body?.includes(name))
-            ).sort((a, b) => a.created_at.localeCompare(b.created_at));
-            if (candidates.length) {
-              const current = candidates[candidates.length - 1];
-              const stable = candidates[0];
-              if (stable.id !== current.id) {
-                await github.rest.issues.updateComment({ owner, repo, comment_id: stable.id, body: current.body });
-                await github.rest.issues.deleteComment({ owner, repo, comment_id: current.id });
+            const ownsComment = c => c.user?.login === 'github-actions[bot]' &&
+              /^<!-- rust-bench-compare:sha [a-f0-9]{40} -->\r?\n/.test(c.body || '') &&
+              names.some(name => c.body.includes(`<!-- rust-bench-compare:section gungraun///${name}/`));
+            const benchmarkComments = comments.filter(ownsComment);
+            const currentSha = context.sha;
+            if (liveHead !== eventHead) {
+              for (const oldRun of benchmarkComments) {
+                if (oldRun.body.startsWith(`<!-- rust-bench-compare:sha ${currentSha} -->`) &&
+                    !oldRun.body.includes('<!-- deku-gungraun-persistent -->')) {
+                  await github.rest.issues.deleteComment({ owner, repo, comment_id: oldRun.id });
+                }
               }
-              for (const stale of candidates.slice(1, -1)) {
-                await github.rest.issues.deleteComment({ owner, repo, comment_id: stale.id });
-              }
-              fs.writeFileSync('gungraun-benchmark-report.md', current.body);
-            } else {
-              core.setFailed('Could not find the combined Gungraun benchmark comment.');
+              core.info(`Skipping stale run for ${eventHead}; current PR head is ${liveHead}.`);
+              core.setOutput('publish', 'false');
+              return;
             }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gungraun-benchmark-report
-          path: gungraun-benchmark-report.md
-          if-no-files-found: error
+            const currentComments = benchmarkComments.filter(c =>
+              c.body.includes(`<!-- rust-bench-compare:sha ${currentSha} -->`)
+            );
+            const complete = currentComments.filter(c => names.every(name => c.body.includes(name)))
+              .sort((a, b) => a.created_at.localeCompare(b.created_at));
+            if (!complete.length) {
+              core.setFailed('Could not find the combined Gungraun benchmark comment.');
+              return;
+            }
+            const latest = complete[complete.length - 1];
+            const stable = benchmarkComments.find(c => c.body.includes('<!-- deku-gungraun-persistent -->')) ||
+              benchmarkComments.slice().sort((a, b) => a.created_at.localeCompare(b.created_at))[0];
+            const report = `<!-- deku-gungraun-persistent -->\n\n${latest.body}`;
+            if (stable.id !== latest.id) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: stable.id, body: report });
+            } else if (!stable.body.startsWith('<!-- deku-gungraun-persistent -->')) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: stable.id, body: report });
+            }
+            for (const old of benchmarkComments) {
+              if (old.id !== stable.id) {
+                await github.rest.issues.deleteComment({ owner, repo, comment_id: old.id });
+              }
+            }
+            fs.writeFileSync('gungraun-benchmark-report.md', report);
+            core.setOutput('publish', 'true');
+      - name: Install GitHub PR artifact extension
+        if: steps.report.outputs.publish == 'true'
+        run: gh extension install github/gh-pr-artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Publish Gungraun PR artifact
+        if: steps.report.outputs.publish == 'true'
+        run: gh pr-artifact publish "$PR_URL" --name gungraun-benchmarks --body-file gungraun-benchmark-report.md --commit "$PR_HEAD_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}

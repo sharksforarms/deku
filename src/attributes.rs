@@ -510,6 +510,7 @@ assert_eq!(data, write_value);
 # seek_from_current
 
 Using the internal reader, seek to current position plus offset before reading field.
+A seek between bit fields keeps the bit offset inside the byte.
 
 Field Example:
 

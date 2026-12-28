@@ -19,6 +19,12 @@
 - `Writer`: a change of bit order inside a byte now writes the bits where the
   reader reads them. `Msb0` bits fill the free bits of the byte from the top, and
   `Lsb0` bits fill them from the bottom. Before, most such writes did not read back
+- `Reader`: a seek from the current position, as `seek_from_current` makes, after
+  an `Lsb0` read that ends inside a byte now keeps the place in the byte. Before,
+  the next read gave bits that were already read
+- `Writer`: a seek with bits waiting to be written now writes them first, with the
+  rest of their byte as zero, and a seek from the current position keeps the
+  place in the byte. Before, the seek dropped the bits
 
 ### Other
 

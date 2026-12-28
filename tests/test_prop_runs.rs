@@ -112,6 +112,53 @@ where
     text(&T::from_reader((&mut NoSeek::new(data), 0)))
 }
 
+/// A stream that gives at most `step` bytes for each `read`, and that fails
+/// where its bytes end if it is `broken`.
+struct Pieces<'a> {
+    inner: Cursor<&'a [u8]>,
+    step: usize,
+    broken: bool,
+}
+
+impl deku::no_std_io::Read for Pieces<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> deku::no_std_io::Result<usize> {
+        let len = buf.len().min(self.step);
+        let read = self.inner.read(&mut buf[..len])?;
+        if read == 0 && len != 0 && self.broken {
+            return Err(deku::no_std_io::ErrorKind::ConnectionReset.into());
+        }
+        Ok(read)
+    }
+}
+
+impl deku::no_std_io::Seek for Pieces<'_> {
+    fn seek(&mut self, pos: deku::no_std_io::SeekFrom) -> deku::no_std_io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// The value read after `offset` bits of `Pieces`, and the bits read.
+fn read_pieces<T>(data: &[u8], offset: usize, step: usize, broken: bool) -> String
+where
+    T: for<'a> DekuReader<'a, ()> + core::fmt::Debug,
+{
+    let mut pieces = Pieces {
+        inner: Cursor::new(data),
+        step,
+        broken,
+    };
+    let mut reader = Reader::new(&mut pieces);
+    if offset > 0 && u8::from_reader_with_ctx(&mut reader, (Endian::Big, BitSize(offset))).is_err()
+    {
+        return String::from("no room for the offset");
+    }
+    let value = T::from_reader_with_ctx(&mut reader, ());
+    if value.is_err() {
+        return text(&value);
+    }
+    text(&(value, reader.bits_read))
+}
+
 /// The bytes written after `offset` zero bits, and the bits written.
 fn write_at<T, C>(value: &T, offset: usize, ctx: C) -> String
 where
@@ -221,7 +268,8 @@ fn assert_same_read(fast: String, slow: String) {
 /// the run it reports `Incomplete` where the field reports its own error.
 /// The bit runs of deku 0.21 do the same.
 fn assert_same_read_but_short(fast: String, slow: String) {
-    if fast.starts_with("Err(Incomplete") && slow.starts_with("Err(") {
+    let short = fast.starts_with("Err(Incomplete") || fast.starts_with("Err(Io(");
+    if short && slow.starts_with("Err(") {
         return;
     }
     assert_same_read(fast, slow)
@@ -242,6 +290,13 @@ macro_rules! assert_twins {
             from_bytes::<$fast>(&data, offset),
             from_bytes::<$slow>(&data, offset),
         );
+        for broken in [false, true] {
+            let step = 1 + len % 4;
+            $same_read(
+                read_pieces::<$fast>(&data, offset, step, broken),
+                read_pieces::<$slow>(&data, offset, step, broken),
+            );
+        }
         #[cfg(feature = "std")]
         $same_read(
             read_unseekable::<$fast>(&data),
@@ -910,6 +965,87 @@ macro_rules! only_bit_fields {
 only_bit_fields!(OnlyBitFieldsFast);
 only_bit_fields!(OnlyBitFieldsSlow, seek_from_current);
 
+/// Runs beside fields of a type parameter, one of them a `bit_field`.
+macro_rules! generic {
+    ($name:ident $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(endian = "big")]
+        struct $name<T, B>
+        where
+            T: DekuWriter<Endian> + for<'a> DekuReader<'a, Endian>,
+            B: DekuBitField + DekuWriter<Endian> + for<'a> DekuReader<'a, Endian>,
+        {
+            #[deku(bits = 3 $(, $extra = "0")*)]
+            a: u8,
+            #[deku(bit_field $(, $extra = "0")*)]
+            b: B,
+            #[deku(bits = 4 $(, $extra = "0")*)]
+            c: u8,
+            $(#[deku($extra = "0")])*
+            d: T,
+            $(#[deku($extra = "0")])*
+            e: u16,
+            $(#[deku($extra = "0")])*
+            f: u32,
+            #[deku(bits = 5, bit_order = "lsb", endian = "little" $(, $extra = "0")*)]
+            g: u8,
+            #[deku(bits = 11, bit_order = "lsb", endian = "little" $(, $extra = "0")*)]
+            h: u16,
+        }
+        impl<T, B> $name<T, B>
+        where
+            T: DekuWriter<Endian> + for<'a> DekuReader<'a, Endian>,
+            B: DekuBitField + DekuWriter<Endian> + for<'a> DekuReader<'a, Endian>,
+        {
+            #[allow(clippy::type_complexity)]
+            fn new((a, b, c, d, e, f, g, h): (u8, B, u8, T, u16, u32, u8, u16)) -> Self {
+                Self { a, b, c, d, e, f, g, h }
+            }
+        }
+    };
+}
+
+generic!(GenericFast);
+generic!(GenericSlow, seek_from_current);
+
+/// As `wide_id`, for an id type and width of its own.
+macro_rules! id_of_type {
+    ($name:ident, $id:tt, $typ:ty, $bits:tt $(, $extra:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+        #[deku(id_type = $id, bits = $bits, endian = "big")]
+        enum $name {
+            #[deku(id = 0)]
+            A(#[deku(bits = 3 $(, $extra = "0")*)] u8),
+            #[deku(id_pat = "1..=9")]
+            B(
+                $typ,
+                #[deku(bits = 1 $(, $extra = "0")*)] bool,
+                #[deku(bits = 3 $(, $extra = "0")*)] u8,
+            ),
+            #[deku(id_pat = "_")]
+            C($typ, #[deku(bits = 4 $(, $extra = "0")*)] u8),
+        }
+        impl $name {
+            fn new((which, id, a, b): (u8, $typ, u8, bool)) -> Self {
+                match which % 3 {
+                    0 => Self::A(a),
+                    1 => Self::B(1 + id % 9, b, a),
+                    _ => Self::C(id, a),
+                }
+            }
+        }
+    };
+}
+
+id_of_type!(Id32Fast, "u32", u32, 12);
+id_of_type!(Id32Slow, "u32", u32, "10 + 2", seek_from_current);
+id_of_type!(Id32FullFast, "u32", u32, 32);
+id_of_type!(Id32FullSlow, "u32", u32, "30 + 2", seek_from_current);
+id_of_type!(Id64Fast, "u64", u64, 13);
+id_of_type!(Id64Slow, "u64", u64, "10 + 3", seek_from_current);
+id_of_type!(Id64WideFast, "u64", u64, 59);
+id_of_type!(Id64WideSlow, "u64", u64, "50 + 9", seek_from_current);
+
 /// A reader that counts the calls of `read`.
 struct Counting<'a> {
     inner: Cursor<&'a [u8]>,
@@ -1422,5 +1558,68 @@ fn byte_runs_with_endian_from_ctx() {
             let fast = CtxBytesFast::new(tuple);
             let slow = CtxBytesSlow::new(tuple);
             assert_same_write(write_at(&fast, offset, ctx), write_at(&slow, offset, ctx));
+        });
+}
+
+#[test]
+fn runs_in_generic_types() {
+    check!()
+        .with_generator((
+            produce::<(u8, bool, u8, u32, u16, u32, u8, u16)>(),
+            bytes(20),
+            0usize..8,
+            0usize..20,
+        ))
+        .cloned()
+        .for_each(|((a, b, c, d, e, f, g, h), data, offset, len)| {
+            let flag = if b { Flag::On } else { Flag::Off };
+            assert_twins!(
+                GenericFast<u32, Flag>,
+                GenericSlow<u32, Flag>,
+                (a, flag, c, d, e, f, g, h),
+                data.clone(),
+                offset,
+                len
+            );
+            assert_twins!(
+                GenericFast<bool, Whole>,
+                GenericSlow<bool, Whole>,
+                (a, Whole(c, a), c, b, e, f, g, h),
+                data,
+                offset,
+                len
+            );
+        });
+}
+
+#[test]
+fn enums_with_a_u32_id() {
+    check!()
+        .with_generator((
+            produce::<(u8, u32, u8, bool)>(),
+            bytes(8),
+            0usize..8,
+            0usize..8,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(Id32Fast, Id32Slow, tuple, data.clone(), offset, len);
+            assert_twins!(Id32FullFast, Id32FullSlow, tuple, data, offset, len);
+        });
+}
+
+#[test]
+fn enums_with_a_u64_id() {
+    check!()
+        .with_generator((
+            produce::<(u8, u64, u8, bool)>(),
+            bytes(12),
+            0usize..8,
+            0usize..12,
+        ))
+        .cloned()
+        .for_each(|(tuple, data, offset, len)| {
+            assert_twins!(Id64Fast, Id64Slow, tuple, data.clone(), offset, len);
+            assert_twins!(Id64WideFast, Id64WideSlow, tuple, data, offset, len);
         });
 }

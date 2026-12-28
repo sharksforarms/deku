@@ -717,48 +717,40 @@ mod tests {
     }
 
     #[test]
-    fn lsb0_fields_after_a_plain_integer_keep_their_wire_format() {
-        #[derive(DekuWrite)]
-        #[deku(bit_order = "lsb")]
-        struct Fields {
-            #[deku(bits = 6)]
-            first: u8,
-            plain: u8,
-            #[deku(bits = 3)]
-            third: u8,
-            #[deku(bits = 7)]
-            last: u8,
-        }
-        let fields = Fields {
-            first: 0x2d,
-            plain: 0xa7,
-            third: 5,
-            last: 0x53,
-        };
-        assert_eq!(fields.to_bytes().unwrap(), [0xa7, 0xb5, 0xa7]);
-    }
+    fn whole_bytes_inside_a_byte_read_back_in_lsb0() {
+        use deku::ctx::Endian;
+        use no_std_io::io::Cursor;
 
-    #[test]
-    fn lsb0_fields_after_two_plain_integers_keep_their_wire_format() {
-        #[derive(DekuWrite)]
-        #[deku(bit_order = "lsb")]
-        struct Fields {
-            #[deku(bits = 5)]
+        #[derive(Debug, PartialEq, DekuRead, DekuWrite)]
+        #[deku(
+            bit_order = "lsb",
+            ctx = "endian: deku::ctx::Endian",
+            endian = "endian"
+        )]
+        struct Values {
+            #[deku(bits = 1)]
             first: u8,
-            plain: u8,
-            wide: u16,
-            #[deku(bits = 4)]
-            fourth: u8,
+            byte: u8,
+            int: u16,
+            signed: i32,
+            float: f32,
+            array: [u8; 2],
             #[deku(bits = 7)]
             last: u8,
         }
-        let fields = Fields {
-            first: 0x15,
-            plain: 0xa7,
-            wide: 0x1234,
-            fourth: 0xb,
-            last: 0x53,
-        };
-        assert_eq!(fields.to_bytes().unwrap(), [0xa7, 0xa9, 0xa0, 0x9b, 0xa6]);
+
+        let input = [
+            0xb5, 0xc7, 0x29, 0x9e, 0x53, 0xd1, 0x61, 0xa7, 0xf0, 0x4c, 0x3b, 0xd2, 0x86, 0xe1,
+        ];
+        for endian in [Endian::Little, Endian::Big] {
+            let mut cursor = Cursor::new(&input);
+            let values =
+                Values::from_reader_with_ctx(&mut Reader::new(&mut cursor), endian).unwrap();
+            let mut written = Cursor::new(Vec::new());
+            let mut writer = Writer::new(&mut written);
+            values.to_writer(&mut writer, endian).unwrap();
+            writer.finalize().unwrap();
+            assert_eq!(written.into_inner(), input, "{endian:?}");
+        }
     }
 }

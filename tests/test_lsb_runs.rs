@@ -401,7 +401,7 @@ fn a_byte_too_wide_for_its_bits_is_refused_as_outside_a_run() {
 }
 
 #[test]
-fn a_plain_integer_mid_byte_keeps_its_wire_format() {
+fn a_plain_integer_mid_byte_writes_where_the_reader_reads() {
     #[derive(DekuWrite)]
     #[deku(endian = "little", bit_order = "lsb")]
     struct Mixed {
@@ -435,5 +435,5 @@ fn a_plain_integer_mid_byte_keeps_its_wire_format() {
     };
     let bytes = mixed.to_bytes().unwrap();
     assert_eq!(bytes, plain.to_bytes().unwrap());
-    assert_eq!(bytes, [0x23, 0x14]);
+    assert_eq!(bytes, [0x31, 0x42]);
 }

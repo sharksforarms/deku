@@ -5,6 +5,7 @@ use crate::writer::Writer;
 use no_std_io::io::{Read, Seek, Write};
 
 use crate::ctx::*;
+use crate::impls::initial_capacity;
 use crate::{DekuError, DekuReader, DekuWriter};
 
 /// Read `T`s into a hashset until a given predicate returns true
@@ -27,7 +28,10 @@ where
     Ctx: Copy,
     Predicate: FnMut(usize, &T) -> bool,
 {
-    let mut res = HashSet::with_capacity_and_hasher(capacity.unwrap_or(0), S::default());
+    let mut res = HashSet::with_capacity_and_hasher(
+        initial_capacity::<T>(capacity.unwrap_or(0)),
+        S::default(),
+    );
 
     let mut found_predicate = false;
     let orig_bits_read = reader.bits_read;
@@ -51,7 +55,10 @@ where
     S: BuildHasher + Default,
     Ctx: Copy,
 {
-    let mut res = HashSet::with_capacity_and_hasher(capacity.unwrap_or(0), S::default());
+    let mut res = HashSet::with_capacity_and_hasher(
+        initial_capacity::<T>(capacity.unwrap_or(0)),
+        S::default(),
+    );
 
     loop {
         if reader.try_end()? {

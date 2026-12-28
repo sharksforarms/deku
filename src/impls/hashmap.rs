@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use no_std_io::io::{Read, Seek, Write};
 
 use crate::ctx::*;
+use crate::impls::initial_capacity;
 use crate::writer::Writer;
 use crate::{DekuError, DekuReader, DekuWriter};
 
@@ -28,7 +29,10 @@ where
     Ctx: Copy,
     Predicate: FnMut(usize, &(K, V)) -> bool,
 {
-    let mut res = HashMap::with_capacity_and_hasher(capacity.unwrap_or(0), S::default());
+    let mut res = HashMap::with_capacity_and_hasher(
+        initial_capacity::<(K, V)>(capacity.unwrap_or(0)),
+        S::default(),
+    );
 
     let mut found_predicate = false;
     let orig_bits_read = reader.bits_read;
@@ -53,7 +57,10 @@ where
     S: BuildHasher + Default,
     Ctx: Copy,
 {
-    let mut res = HashMap::with_capacity_and_hasher(capacity.unwrap_or(0), S::default());
+    let mut res = HashMap::with_capacity_and_hasher(
+        initial_capacity::<(K, V)>(capacity.unwrap_or(0)),
+        S::default(),
+    );
 
     loop {
         if reader.try_end()? {

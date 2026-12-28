@@ -1,0 +1,34 @@
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+name: Random shapes
+
+permissions:
+  contents: read
+
+jobs:
+  random_shapes:
+    name: Check random types
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+
+      # Each run checks new seeds, and a rerun of it checks the same ones.
+      - name: Check random types
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          PROGRAMS: 24
+        run: tests/random_shapes/run.sh "$((GITHUB_RUN_NUMBER * PROGRAMS))" "$PROGRAMS" 50 300
+
+      - name: Show the findings
+        if: failure()
+        working-directory: tests/random_shapes
+        run: |
+          head -n 50 errors.log || true
+          grep -A 12 '^FOUND' report.log | head -n 200 || true

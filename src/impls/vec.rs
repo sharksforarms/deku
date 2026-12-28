@@ -5,7 +5,8 @@ use no_std_io::io::{Read, Seek, SeekFrom, Write};
 use alloc::vec::Vec;
 
 use crate::error::NeedSize;
-use crate::reader::Reader;
+use crate::impls::initial_capacity;
+use crate::reader::{Leftover, Reader};
 use crate::writer::Writer;
 use crate::{DekuError, DekuWriter};
 use crate::{DekuReader, ctx::*};
@@ -14,6 +15,18 @@ impl DekuReader<'_, ReadExact> for Vec<u8> {
     fn from_reader_with_ctx<R: Read + Seek>(
         reader: &mut Reader<R>,
         exact: ReadExact,
+    ) -> Result<Self, DekuError>
+    where
+        Self: Sized,
+    {
+        Self::from_reader_with_ctx(reader, (exact, Order::default()))
+    }
+}
+
+impl DekuReader<'_, (ReadExact, Order)> for Vec<u8> {
+    fn from_reader_with_ctx<R: Read + Seek>(
+        reader: &mut Reader<R>,
+        (exact, order): (ReadExact, Order),
     ) -> Result<Self, DekuError>
     where
         Self: Sized,
@@ -32,12 +45,17 @@ impl DekuReader<'_, ReadExact> for Vec<u8> {
             .seek(SeekFrom::Start(pos))
             .map_err(|e| DekuError::Io(e.kind()))?;
 
-        if (end - pos) < exact.0 as u64 {
-            return Err(DekuError::Incomplete(NeedSize::new(exact.0 * 8)));
+        // A seek can go past the end. A byte that `try_end` read ahead is no
+        // longer in the inner reader.
+        let read_ahead = u64::from(matches!(reader.leftover, Some(Leftover::Byte(_))));
+        if end.saturating_sub(pos) + read_ahead < exact.0 as u64 {
+            return Err(DekuError::Incomplete(NeedSize::new(
+                exact.0.saturating_mul(8),
+            )));
         }
 
         let mut bytes = alloc::vec![0x00; exact.0];
-        let _ = reader.read_bytes(exact.0, &mut bytes, Order::Lsb0)?;
+        let _ = reader.read_bytes(exact.0, &mut bytes, order)?;
         Ok(bytes)
     }
 }
@@ -50,7 +68,7 @@ fn read_count_of_primitive<T, const N: usize, R: Read + Seek>(
     count: usize,
     from_bytes: impl Fn([u8; N]) -> T,
 ) -> Result<Vec<T>, DekuError> {
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(initial_capacity::<T>(count));
     let mut buf = [0u8; COUNT_CHUNK_BYTES];
     while values.len() < count {
         let elements = (count - values.len()).min(COUNT_CHUNK_BYTES / N);
@@ -155,7 +173,7 @@ where
         return Ok(Vec::new());
     }
 
-    let mut res = capacity.map_or_else(Vec::new, Vec::with_capacity);
+    let mut res = Vec::with_capacity(initial_capacity::<T>(capacity.unwrap_or(0)));
 
     let start_read = reader.bits_read;
 
@@ -187,7 +205,7 @@ where
         return Ok(Vec::new());
     }
 
-    let mut res = capacity.map_or_else(Vec::new, Vec::with_capacity);
+    let mut res = Vec::with_capacity(initial_capacity::<T>(capacity.unwrap_or(0)));
     loop {
         if reader.try_end()? {
             break;

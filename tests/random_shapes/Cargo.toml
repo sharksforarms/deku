@@ -1,0 +1,20 @@
+[package]
+name = "random-shapes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["std", "bits", "descriptive-errors"]
+std = ["deku/std"]
+bits = ["deku/bits"]
+descriptive-errors = ["deku/descriptive-errors"]
+
+[dependencies]
+deku = { path = "../..", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false

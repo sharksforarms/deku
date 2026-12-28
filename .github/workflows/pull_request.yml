@@ -1,8 +1,11 @@
-on: [pull_request]
 name: CI Pull Request
+
+on: [pull_request]
 
 permissions:
   contents: read
+  pull-requests: write
+  issues: write
 
 concurrency:
   group: bench-${{ github.event.pull_request.number }}
@@ -36,4 +39,45 @@ jobs:
           branchName: ${{ github.base_ref }}
           benchName: ${{ matrix.bench }}
           features: alloc,bits
-          token: ${{ secrets.GITHUB_TOKEN }}
+
+  updateBenchmarkComment:
+    name: Update benchmark comment and artifact
+    runs-on: ubuntu-latest
+    needs: runCallgrindBenchmark
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Keep one current benchmark comment and assemble report
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            const names = ['deku_callgrind', 'bebits_callgrind', 'protocol_pipeline_callgrind'];
+            const candidates = comments.filter(c =>
+              c.user?.type === 'Bot' && names.every(name => c.body?.includes(name))
+            ).sort((a, b) => a.created_at.localeCompare(b.created_at));
+            if (candidates.length) {
+              const current = candidates[candidates.length - 1];
+              const stable = candidates[0];
+              if (stable.id !== current.id) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: stable.id, body: current.body });
+                await github.rest.issues.deleteComment({ owner, repo, comment_id: current.id });
+              }
+              for (const stale of candidates.slice(1, -1)) {
+                await github.rest.issues.deleteComment({ owner, repo, comment_id: stale.id });
+              }
+              fs.writeFileSync('gungraun-benchmark-report.md', current.body);
+            } else {
+              core.setFailed('Could not find the combined Gungraun benchmark comment.');
+            }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gungraun-benchmark-report
+          path: gungraun-benchmark-report.md
+          if-no-files-found: error

@@ -572,6 +572,7 @@ fn emit_lsb_run_write(
     let total: usize = run.iter().map(|field| field.bits).sum();
     let bytes = total / 8;
     let ident_str = ident.to_string();
+    let mut fits = TokenStream::new();
     let mut checks = TokenStream::new();
     let mut terms = Vec::with_capacity(run.len());
     let mut fallback = TokenStream::new();
@@ -581,24 +582,22 @@ fn emit_lsb_run_write(
         let field_ident = f.get_ident(start + offset, object_prefix.is_none());
         let value = quote! { (*(#object_prefix #field_ident) as u64) };
         let bits = field.bits;
-        let mask = super::low_mask(bits);
+        // An invalid field must fail only after the preceding fields have
+        // written. Select the per-field path before any traces or assertions.
+        if field.can_overflow {
+            let mask = super::low_mask(bits);
+            fits.extend(quote! { && #value <= #mask });
+        }
         checks.extend(super::trace_field(
             &crate_,
             "Writing",
             &ident_str,
             &field_ident,
         ));
-        // Every field keeps the assertions and the rejection its own write
-        // performs, in field order. A field that fills its type cannot fail
-        // the rejection. The write of a `u8` words it as the unordered write.
         let (assert, assert_eq) = write_assertions(f, start + offset, object_prefix, &ident_str);
         checks.extend(assert);
         checks.extend(assert_eq);
-        let ordered = !matches!(&field.ty, syn::Type::Path(p) if p.path.is_ident("u8"));
-        checks.extend(quote! {
-            ::#crate_::writer::check_bit_size::<#ordered>(#value, #bits)?;
-        });
-        terms.push(quote! { ((#value & #mask) << #shift) });
+        terms.push(quote! { (#value << #shift) });
         fallback.extend(emit_field_write(
             input,
             start + offset,
@@ -610,7 +609,7 @@ fn emit_lsb_run_write(
         shift += bits;
     }
     Ok(quote! {
-        if __deku_writer.is_aligned() {
+        if __deku_writer.is_aligned() #fits {
             #checks
             let __deku_lsb_run: u64 = #(#terms)|*;
             __deku_writer.write_bytes(&__deku_lsb_run.to_le_bytes()[..#bytes])?;

@@ -790,6 +790,7 @@ pub(crate) fn const_id_bits(_: &DekuData) -> Option<usize> {
 pub(crate) struct LsbRunField {
     pub(crate) bits: usize,
     pub(crate) ty: syn::Type,
+    pub(crate) can_overflow: bool,
 }
 
 /// A little-endian `Lsb0` unsigned integer with literal or implicit width,
@@ -828,6 +829,7 @@ fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
     (1..=width).contains(&bits).then(|| LsbRunField {
         bits,
         ty: f.ty.clone(),
+        can_overflow: bits < width,
     })
 }
 

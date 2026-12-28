@@ -244,3 +244,27 @@ fn a_plain_integer_mid_byte_keeps_its_wire_format() {
     assert_eq!(bytes, plain.to_bytes().unwrap());
     assert_eq!(bytes, [0x23, 0x14]);
 }
+
+#[derive(Debug, DekuRead, DekuWrite)]
+#[deku(endian = "little", bit_order = "lsb")]
+struct Pair {
+    #[deku(bits = 8)]
+    a: u8,
+    #[deku(bits = 8)]
+    b: u16,
+}
+
+#[test]
+fn a_late_width_error_preserves_earlier_writes_and_errors() {
+    let pair = Pair { a: 1, b: 256 };
+    assert_eq!(
+        pair.to_slice(&mut []),
+        Err(DekuError::Io(deku::no_std_io::ErrorKind::WriteZero))
+    );
+    let mut buf = [0xee];
+    assert!(matches!(
+        pair.to_slice(&mut buf),
+        Err(DekuError::InvalidParam(_))
+    ));
+    assert_eq!(buf, [1]);
+}

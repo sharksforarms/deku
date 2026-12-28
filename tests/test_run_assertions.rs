@@ -196,3 +196,74 @@ fn a_write_reports_the_first_failing_field() {
         "{result:?}"
     );
 }
+
+#[test]
+fn lsb_assertions_run_once_aligned_or_not() {
+    use std::cell::Cell;
+
+    #[derive(DekuRead)]
+    #[deku(endian = "little", bit_order = "lsb", ctx = "calls: &Cell<usize>")]
+    struct Pair {
+        #[deku(bits = 4)]
+        a: u8,
+        #[deku(bits = 4, assert = "{ calls.set(calls.get() + 1); *a == *b }")]
+        b: u8,
+    }
+
+    for (offset, probe) in [(0, false), (4, false), (0, true)] {
+        let mut reader = Reader::new(deku::no_std_io::Cursor::new([0; 2]));
+        reader.skip_bits(offset, deku::ctx::Order::Lsb0).unwrap();
+        if probe {
+            assert!(!reader.try_end().unwrap());
+        }
+        let calls = Cell::new(0);
+        let pair = Pair::from_reader_with_ctx(&mut reader, &calls).unwrap();
+        assert_eq!((pair.a, pair.b), (0, 0));
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[test]
+fn a_failed_assertion_precedes_truncated_trailing_padding() {
+    #[derive(Debug, DekuRead, PartialEq)]
+    #[deku(endian = "big")]
+    struct Padded {
+        #[deku(bits = 4)]
+        a: u8,
+        #[deku(bits = 4, assert_eq = "0", pad_bits_after = "4")]
+        b: u8,
+    }
+
+    assert!(matches!(
+        Padded::from_bytes((&[0x01], 0)),
+        Err(DekuError::Assertion(_))
+    ));
+    assert!(matches!(
+        Padded::from_bytes((&[0x00], 0)),
+        Err(DekuError::Incomplete(_))
+    ));
+}
+
+#[test]
+fn writer_assertions_see_the_preceding_write() {
+    #[derive(DekuWrite)]
+    #[deku(endian = "big")]
+    struct Msb {
+        #[deku(bits = 8)]
+        a: u8,
+        #[deku(bits = 4, assert = "deku::writer.bits_written == 8")]
+        b: u8,
+    }
+
+    #[derive(DekuWrite)]
+    #[deku(endian = "little", bit_order = "lsb")]
+    struct Lsb {
+        #[deku(bits = 8)]
+        a: u8,
+        #[deku(bits = 8, assert = "deku::writer.bits_written == 8")]
+        b: u8,
+    }
+
+    assert_eq!(Msb { a: 1, b: 2 }.to_bytes().unwrap(), [1, 0x20]);
+    assert_eq!(Lsb { a: 1, b: 2 }.to_bytes().unwrap(), [1, 2]);
+}

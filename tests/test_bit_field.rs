@@ -695,3 +695,24 @@ fn a_to_bit_run_past_its_width_is_caught_in_debug() {
     }
     .to_bytes();
 }
+
+#[test]
+fn an_assertion_can_reference_both_fields_in_a_bit_field_run() {
+    #[derive(Debug, DekuRead)]
+    #[deku(endian = "big")]
+    struct Checked {
+        #[deku(bit_field)]
+        flag: Flag,
+        #[deku(bits = 7, assert = "*flag == Flag::On && *value < 100")]
+        value: u8,
+    }
+
+    let (_, checked) = Checked::from_bytes((&[0x81], 0)).unwrap();
+    assert_eq!((checked.flag, checked.value), (Flag::On, 1));
+    for byte in [0x01, 0xff] {
+        assert!(matches!(
+            Checked::from_bytes((&[byte], 0)),
+            Err(DekuError::Assertion(_))
+        ));
+    }
+}

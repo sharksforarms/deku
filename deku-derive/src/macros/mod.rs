@@ -923,7 +923,12 @@ pub(crate) fn plan_bit_runs(
         let mut floor = 0usize;
         let mut j = i;
         while j < fields.len() {
-            let Some(field) = run_field(input, fields.fields[j]) else {
+            let f = fields.fields[j];
+            // The field's own read checks its assertion before skipping padding.
+            if ends_run(f, run_use) && f.pad_bits_after.is_some() {
+                break;
+            }
+            let Some(field) = run_field(input, f) else {
                 break;
             };
             let bits = field.lit_span().unwrap_or(1);
@@ -933,7 +938,7 @@ pub(crate) fn plan_bit_runs(
             floor += bits;
             run.push(field);
             j += 1;
-            if ends_run(fields.fields[j - 1], run_use) {
+            if ends_run(f, run_use) {
                 break;
             }
         }

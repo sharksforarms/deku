@@ -946,7 +946,7 @@ impl FieldData {
             ..self.clone()
         }
         .any_field_set()
-            || self.assertion_reads_an_offset()
+            || self.assertion_uses_cursor()
     }
 
     /// True if the field carries an attribute a byte run cannot reproduce.
@@ -964,18 +964,20 @@ impl FieldData {
             ..self.clone()
         }
         .any_field_set()
-            || self.assertion_reads_an_offset()
+            || self.assertion_uses_cursor()
     }
 
-    /// True if an assertion reads `__deku_bit_offset` or `__deku_byte_offset`,
-    /// which a run, read in one call, has none of for each field.
-    fn assertion_reads_an_offset(&self) -> bool {
+    /// A run cannot expose the original cursor state at each field.
+    fn assertion_uses_cursor(&self) -> bool {
         [&self.assert, &self.assert_eq]
             .into_iter()
             .flatten()
             .any(|tokens| {
                 let text = tokens.to_string();
-                text.contains("__deku_bit_offset") || text.contains("__deku_byte_offset")
+                text.contains("__deku_bit_offset")
+                    || text.contains("__deku_byte_offset")
+                    || text.contains("__deku_writer")
+                    || text.contains("__deku_reader")
             })
     }
 

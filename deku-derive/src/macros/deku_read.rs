@@ -677,6 +677,7 @@ fn emit_lsb_run_read(
         extracts.extend(quote! {
             #trace
             let #internal = #extract;
+            let #field_ident = &#internal;
         });
         let (_, read) = emit_field_read(input, start + offset, f, ident, false)?;
         fallback.extend(read);
@@ -694,13 +695,13 @@ fn emit_lsb_run_read(
             )?;
             let #run_ident = u64::from_le_bytes(__deku_lsb_bytes);
             #extracts
+            #assertions
             (#(#internals,)*)
         } else {
             #fallback
             (#(#internals,)*)
         };
         #(let #idents = &#internals;)*
-        #assertions
     };
     Ok((idents, read))
 }
@@ -781,7 +782,6 @@ fn emit_bit_run_read(
     let mut idents = Vec::with_capacity(run.len());
     let mut internals = Vec::with_capacity(run.len());
     let mut extracts = TokenStream::new();
-    // With a fallback, bind the fields after the `if const`.
     let fallback = needs_fallback(run);
     for (offset, field) in run.iter().enumerate() {
         let f = fields.fields[start + offset];
@@ -827,10 +827,8 @@ fn emit_bit_run_read(
         extracts.extend(quote! {
             #trace_field_log
             let #internal = #extract;
+            let #field_ident = &#internal;
         });
-        if !fallback {
-            extracts.extend(quote! { let #field_ident = &#internal; });
-        }
         idents.push(field_ident);
         internals.push(internal);
     }
@@ -859,8 +857,7 @@ fn emit_bit_run_read(
         }
         _ => quote! { __deku_reader.read_bits_uint_msb0(#total)? },
     };
-    let ident_str_of_run = ident.to_string();
-    let assertions = run_assertions(fields, start, run.len(), &ident_str_of_run);
+    let assertions = run_assertions(fields, start, run.len(), &ident_str);
     let batched = quote! {
         let #run_ident: u64 = #read_run;
         #extracts

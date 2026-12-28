@@ -776,7 +776,7 @@ impl no_std_io::io::Write for SliceWriter<'_> {
         let start = self.position.min(self.bytes.len());
         let length = buf.len().min(self.bytes.len() - start);
         self.bytes[start..start + length].copy_from_slice(&buf[..length]);
-        self.position = start + length;
+        self.position += length;
         Ok(length)
     }
 
@@ -810,6 +810,10 @@ impl SliceWriter<'_> {
     #[cold]
     fn write_all_cut(&mut self, buf: &[u8]) -> no_std_io::io::Result<()> {
         use no_std_io::io::Write;
+        // An empty write succeeds even after seeking beyond the slice.
+        if buf.is_empty() {
+            return Ok(());
+        }
         let written = self.write(buf)?;
         debug_assert!(written < buf.len());
         Err(no_std_io::io::ErrorKind::WriteZero.into())
@@ -844,7 +848,7 @@ mod slice_writer_tests {
     #[test]
     fn a_slice_writer_writes_and_seeks_as_a_cursor() {
         type Step = dyn Fn(&mut dyn WriteSeek) -> String;
-        let steps: [&Step; 9] = [
+        let steps: &[&Step] = &[
             &|w| format!("{:?}", w.write_all(&[1, 2, 3]).is_ok()),
             &|w| format!("{:?}", w.seek(SeekFrom::Current(-1)).ok()),
             &|w| format!("{:?}", w.write(&[9, 9]).ok()),
@@ -853,6 +857,9 @@ mod slice_writer_tests {
             &|w| format!("{:?}", w.stream_position().ok()),
             &|w| format!("{:?}", w.seek(SeekFrom::Start(20)).ok()),
             &|w| format!("{:?}", w.write(&[5]).ok()),
+            &|w| format!("{:?}", w.stream_position().ok()),
+            &|w| format!("{:?}", w.write_all(&[]).is_ok()),
+            &|w| format!("{:?}", w.seek(SeekFrom::Current(-1)).ok()),
             &|w| format!("{:?}", w.seek(SeekFrom::Current(-30)).is_err()),
         ];
         let (mut a, mut b) = ([0u8; 8], [0u8; 8]);

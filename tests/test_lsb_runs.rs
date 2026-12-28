@@ -206,3 +206,41 @@ fn a_byte_too_wide_for_its_bits_is_refused_as_outside_a_run() {
     assert!(batched.is_err(), "{batched:?}");
     assert_eq!(format!("{batched:?}"), format!("{plain:?}"));
 }
+
+#[test]
+fn a_plain_integer_mid_byte_keeps_its_wire_format() {
+    #[derive(DekuWrite)]
+    #[deku(endian = "little", bit_order = "lsb")]
+    struct Mixed {
+        #[deku(bits = 4)]
+        a: u8,
+        b: u8,
+        #[deku(bits = 4)]
+        c: u8,
+    }
+
+    #[derive(DekuWrite)]
+    #[deku(endian = "little", bit_order = "lsb")]
+    struct Plain {
+        #[deku(bits = 4)]
+        a: u8,
+        #[deku(seek_from_current = "0")]
+        b: u8,
+        #[deku(bits = 4)]
+        c: u8,
+    }
+
+    let mixed = Mixed {
+        a: 1,
+        b: 0x23,
+        c: 4,
+    };
+    let plain = Plain {
+        a: 1,
+        b: 0x23,
+        c: 4,
+    };
+    let bytes = mixed.to_bytes().unwrap();
+    assert_eq!(bytes, plain.to_bytes().unwrap());
+    assert_eq!(bytes, [0x23, 0x14]);
+}

@@ -792,9 +792,8 @@ pub(crate) struct LsbRunField {
     pub(crate) ty: syn::Type,
 }
 
-/// A field a little-endian `Lsb0` run can serve: a literal `bits` on an
-/// unsigned primitive, or one bit of a `bool`, explicitly little-endian and
-/// `Lsb0`, carrying nothing else.
+/// A little-endian `Lsb0` unsigned integer with literal or implicit width,
+/// or one bit of a `bool`.
 #[cfg(feature = "bits")]
 fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
     if f.any_field_set_incompatible_with_bit_run()
@@ -869,17 +868,21 @@ pub(crate) fn plan_lsb_runs(
         }
         let mut run = Vec::new();
         let mut total = 0;
-        while let Some(field) = fields
-            .fields
-            .get(i + run.len())
-            .and_then(|f| lsb_run_field(input, f))
-        {
+        for &f in &fields.fields[i..] {
+            // A plain integer uses write_bytes, whose handling of pending
+            // bits differs from an explicit full-width Lsb0 bit write.
+            if run_use == RunUse::Write && total % 8 != 0 && f.bits.is_none() {
+                break;
+            }
+            let Some(field) = lsb_run_field(input, f) else {
+                break;
+            };
             if total + field.bits > u64::BITS as usize {
                 break;
             }
             total += field.bits;
             run.push(field);
-            if ends_run(fields.fields[i + run.len() - 1], run_use) {
+            if ends_run(f, run_use) {
                 break;
             }
         }

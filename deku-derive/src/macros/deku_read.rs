@@ -566,6 +566,8 @@ fn emit_field_reads(
             let (idents, read) = match run {
                 #[cfg(feature = "bits")]
                 ReadRun::Bits(run) => emit_bit_run_read(input, fields, i, run, ident)?,
+                #[cfg(feature = "bits")]
+                ReadRun::LsbBits(run) => emit_lsb_run_read(input, fields, i, run, ident)?,
                 ReadRun::Bytes(run) => emit_byte_run_read(fields, i, run, ident)?,
             };
             i += idents.len();
@@ -637,6 +639,73 @@ pub(crate) fn byte_array_len(input: &DekuData, f: &FieldData) -> Option<usize> {
     (len != 0).then_some(len)
 }
 
+/// A little-endian `Lsb0` run of whole bytes: where no bits are left over,
+/// one read of a little-endian integer, and each field from its bits, the
+/// first field lowest. Off a byte boundary, the fields' own reads.
+#[cfg(feature = "bits")]
+fn emit_lsb_run_read(
+    input: &DekuData,
+    fields: &Fields<&FieldData>,
+    start: usize,
+    run: &[super::LsbRunField],
+    ident: &TokenStream,
+) -> Result<(Vec<TokenStream>, TokenStream), syn::Error> {
+    let crate_ = super::get_crate_name();
+    let total: usize = run.iter().map(|field| field.bits).sum();
+    let bytes = total / 8;
+    let run_ident = quote::format_ident!("__deku_lsb_run_{}", start);
+    let ident_str = ident.to_string();
+    let assertions = run_assertions(fields, start, run.len(), &ident_str);
+
+    let mut idents = Vec::with_capacity(run.len());
+    let mut internals = Vec::with_capacity(run.len());
+    let mut extracts = TokenStream::new();
+    let mut fallback = TokenStream::new();
+    let mut shift = 0usize;
+    for (offset, field) in run.iter().enumerate() {
+        let f = fields.fields[start + offset];
+        let field_ident = f.get_ident(start + offset, true);
+        let internal = gen_internal_field_ident(&field_ident);
+        let ty = &field.ty;
+        let mask = super::low_mask(field.bits);
+        let trace = super::trace_field(&crate_, "Reading", &ident_str, &field_ident);
+        let extract = if is_bool(ty) {
+            quote! { ((#run_ident >> #shift) & 1) != 0 }
+        } else {
+            quote! { ((#run_ident >> #shift) & #mask) as #ty }
+        };
+        extracts.extend(quote! {
+            #trace
+            let #internal = #extract;
+            let #field_ident = &#internal;
+        });
+        let (_, read) = emit_field_read(input, start + offset, f, ident, false)?;
+        fallback.extend(read);
+        idents.push(field_ident);
+        internals.push(internal);
+        shift += field.bits;
+    }
+    let read = quote! {
+        let (#(#internals,)*) = if __deku_reader.leftover.is_none() {
+            let mut __deku_lsb_bytes = [0u8; 8];
+            __deku_reader.read_bytes_const_into::<#bytes>(
+                ::core::convert::TryInto::try_into(&mut __deku_lsb_bytes[..#bytes])
+                    .expect("a run of whole bytes"),
+                ::#crate_::ctx::Order::Lsb0,
+            )?;
+            let #run_ident = u64::from_le_bytes(__deku_lsb_bytes);
+            #extracts
+            #assertions
+            (#(#internals,)*)
+        } else {
+            #fallback
+            (#(#internals,)*)
+        };
+        #(let #idents = &#internals;)*
+    };
+    Ok((idents, read))
+}
+
 /// Read all fields into one buffer, then decode each field from its slice.
 /// With no buffered input, the reader calls `read_exact` once. If that call
 /// fails, the underlying stream may already have advanced.
@@ -653,6 +722,7 @@ fn emit_byte_run_read(
         Some(endian) => super::gen_endian_from_str(endian)?,
         None => quote! { ::#crate_::ctx::Endian::default() },
     };
+    let assertions = run_assertions(fields, start, run.widths.len(), &ident.to_string());
     let ident = ident.to_string();
 
     let mut idents = Vec::with_capacity(run.widths.len());
@@ -664,12 +734,7 @@ fn emit_byte_run_read(
         let internal = gen_internal_field_ident(&field_ident);
         let ty = &f.ty;
         let end = at + bytes;
-        let trace_field_log = if cfg!(feature = "logging") {
-            let field_ident_str = field_ident.to_string();
-            quote! { ::#crate_::log::trace!("Reading: {}.{}", #ident, #field_ident_str); }
-        } else {
-            quote! {}
-        };
+        let trace_field_log = super::trace_field(&crate_, "Reading", &ident, &field_ident);
         extracts.extend(quote! {
             #trace_field_log
             let #internal = {
@@ -693,6 +758,7 @@ fn emit_byte_run_read(
         let mut #buffer = [0u8; #total];
         __deku_reader.read_bytes_const_into::<#total>(&mut #buffer, ::#crate_::ctx::Order::default())?;
         #extracts
+        #assertions
     };
     Ok((idents, read))
 }
@@ -716,7 +782,6 @@ fn emit_bit_run_read(
     let mut idents = Vec::with_capacity(run.len());
     let mut internals = Vec::with_capacity(run.len());
     let mut extracts = TokenStream::new();
-    // With a fallback, bind the fields after the `if const`.
     let fallback = needs_fallback(run);
     for (offset, field) in run.iter().enumerate() {
         let f = fields.fields[start + offset];
@@ -758,19 +823,12 @@ fn emit_bit_run_read(
                 <#ty as ::#crate_::DekuBitField>::from_bit_run(#run_ident >> #shift)?
             },
         };
-        let trace_field_log = if cfg!(feature = "logging") {
-            let field_ident_str = field_ident.to_string();
-            quote! { ::#crate_::log::trace!("Reading: {}.{}", #ident_str, #field_ident_str); }
-        } else {
-            quote! {}
-        };
+        let trace_field_log = super::trace_field(&crate_, "Reading", &ident_str, &field_ident);
         extracts.extend(quote! {
             #trace_field_log
             let #internal = #extract;
+            let #field_ident = &#internal;
         });
-        if !fallback {
-            extracts.extend(quote! { let #field_ident = &#internal; });
-        }
         idents.push(field_ident);
         internals.push(internal);
     }
@@ -799,13 +857,14 @@ fn emit_bit_run_read(
         }
         _ => quote! { __deku_reader.read_bits_uint_msb0(#total)? },
     };
+    let assertions = run_assertions(fields, start, run.len(), &ident_str);
     let batched = quote! {
         let #run_ident: u64 = #read_run;
         #extracts
     };
 
     if !fallback {
-        return Ok((idents, batched));
+        return Ok((idents, quote! { #batched #assertions }));
     }
 
     // The field reads the run replaces, for when it turns out not to fit. Both
@@ -826,6 +885,7 @@ fn emit_bit_run_read(
     let read = quote! {
         let (#(#internals,)*) = if const { #batch } {
             #batched
+            #assertions
             (#(#internals,)*)
         } else {
             #fallback
@@ -915,6 +975,73 @@ fn emit_padding_bytes(bit_size: &TokenStream) -> TokenStream {
     }
 }
 
+/// The `assert` and the `assert_eq` of the field `f` at `i`, as its read
+/// checks them once the field is read.
+fn read_assertions(
+    f: &FieldData,
+    i: usize,
+    ident: &str,
+) -> (Option<TokenStream>, Option<TokenStream>) {
+    let field_ident = f.get_ident(i, true);
+    let field_ident_str = field_ident.to_string();
+    let internal_field_ident = gen_internal_field_ident(&field_ident);
+    let field_assert = f.assert.as_ref().map(|v| {
+        let return_error = assertion_failed(v, ident, &field_ident_str, None);
+        quote! {
+            if (!(#v)) {
+                #return_error
+            }
+        }
+    });
+    let field_assert_eq = f.assert_eq.as_ref().map(|v| {
+        let return_error = assertion_failed(v, ident, &field_ident_str, Some(&field_ident));
+        quote! {
+            if (!(#internal_field_ident == (#v))) {
+                #return_error
+            } else {
+                // do nothing
+            }
+        }
+    });
+    (field_assert, field_assert_eq)
+}
+
+/// The assertions of the fields of a run that starts at `start`, checked
+/// in field order once the whole run is read, as each field's own read
+/// would have checked them.
+pub(crate) fn run_assertions(
+    fields: &Fields<&FieldData>,
+    start: usize,
+    len: usize,
+    ident: &str,
+) -> TokenStream {
+    let mut checks = TokenStream::new();
+    for offset in 0..len {
+        let (assert, assert_eq) =
+            read_assertions(fields.fields[start + offset], start + offset, ident);
+        checks.extend(assert);
+        checks.extend(assert_eq);
+    }
+    checks
+}
+
+/// Whether `ty` is written as `Vec<u8>`, which `count` and `read_all` read in
+/// one call in place of one call per byte.
+fn is_vec_u8(ty: &syn::Type) -> bool {
+    use syn::{GenericArgument, PathArguments, Type};
+
+    if let Type::Path(type_path) = ty
+        && type_path.path.segments.len() == 1
+        && type_path.path.segments[0].ident == "Vec"
+        && let PathArguments::AngleBracketed(generic_args) = &type_path.path.segments[0].arguments
+        && generic_args.args.len() == 1
+        && let GenericArgument::Type(Type::Path(arg_path)) = &generic_args.args[0]
+    {
+        return arg_path.path.is_ident("u8");
+    }
+    false
+}
+
 fn emit_field_read(
     input: &DekuData,
     i: usize,
@@ -1001,36 +1128,11 @@ fn emit_field_read(
 
     let ident = ident.to_string();
     let field_ident = f.get_ident(i, true);
-    let field_ident_str = field_ident.to_string();
     let internal_field_ident = gen_internal_field_ident(&field_ident);
 
-    let field_assert = f.assert.as_ref().map(|v| {
-        let return_error = assertion_failed(v, &ident, &field_ident_str, None);
-        quote! {
-            if (!(#v)) {
-                #return_error
-            }
-        }
-    });
+    let (field_assert, field_assert_eq) = read_assertions(f, i, &ident);
 
-    let field_assert_eq = f.assert_eq.as_ref().map(|v| {
-        let return_error = assertion_failed(v, &ident, &field_ident_str, Some(&field_ident));
-        quote! {
-            if (!(#internal_field_ident == (#v))) {
-                #return_error
-            } else {
-                // do nothing
-            }
-        }
-    });
-
-    let trace_field_log = if cfg!(feature = "logging") {
-        quote! {
-            ::#crate_::log::trace!("Reading: {}.{}", #ident, #field_ident_str);
-        }
-    } else {
-        quote! {}
-    };
+    let trace_field_log = super::trace_field(&crate_, "Reading", &ident, &field_ident);
 
     let magic_read = if let Some(magic) = &f.magic {
         emit_magic_read_lit(&crate_, magic)
@@ -1081,19 +1183,7 @@ fn emit_field_read(
                 __deku_variant_id;
             }
         } else if let Some(field_count) = &f.count {
-            use syn::{GenericArgument, PathArguments, Type};
-            let mut is_vec_u8 = false;
-            if let Type::Path(type_path) = &f.ty
-                && type_path.path.segments.len() == 1
-                && type_path.path.segments[0].ident == "Vec"
-                && let PathArguments::AngleBracketed(generic_args) =
-                    &type_path.path.segments[0].arguments
-                && generic_args.args.len() == 1
-                && let GenericArgument::Type(Type::Path(arg_path)) = &generic_args.args[0]
-            {
-                is_vec_u8 = arg_path.path.is_ident("u8");
-            }
-            if is_vec_u8 {
+            if is_vec_u8(&f.ty) {
                 quote! {
                     {
                         use core::borrow::Borrow;
@@ -1136,6 +1226,12 @@ fn emit_field_read(
                     __deku_reader,
                     (::#crate_::ctx::Limit::new_until(#field_until), (#read_args))
                 )?
+            }
+        } else if f.read_all && f.map.is_none() && read_args.is_empty() && is_vec_u8(&f.ty) {
+            // Only a raw byte read can omit the element context. A map can
+            // also change the input type independently of the field type.
+            quote! {
+                #type_as_deku_read::from_reader_with_ctx(__deku_reader, ::#crate_::ctx::ReadToEnd)?
             }
         } else if f.read_all {
             quote! {

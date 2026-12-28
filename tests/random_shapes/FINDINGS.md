@@ -1,16 +1,18 @@
 # Findings
 
 Found on 2026-12-27 at `2d01b7f1`, with about 5,900 random types. "Since" is the
-first pull request with the bug, or `master` if it is older than this stack.
+first pull request with the bug, or `master` if it is older than this stack. #701
+fixes 1, and this branch fixes 2 to 5. Bug 6 is still there, because the fix changes
+the bytes that existing programs write. The generator reports it as `round-trip`.
 
-| | Bug | Since |
-| --- | --- | --- |
-| 1 | A `bit_field` before a field with an `assert` does not compile | #701 |
-| 2 | A large `count` from the input makes a read panic or abort | `master` |
-| 3 | A `Vec<u8>` with a `count` past the end of the input panics | `master` |
-| 4 | A `Vec<u8>` that starts inside a byte, or that has `bits`, reads wrong values | `master` |
-| 5 | A `Vec<u8>` with a `count` in a `read_all` list fails on valid input | `master` |
-| 6 | An `Lsb0` write of whole bytes that starts inside a byte does not read back | `master` |
+| | Bug | Since | Test |
+| --- | --- | --- | --- |
+| 1 | A `bit_field` before a field with an `assert` does not compile | #701 | `test_bit_field.rs` |
+| 2 | A large `count` from the input makes a read panic or abort | `master` | `test_huge_count.rs` |
+| 3 | A `Vec<u8>` with a `count` past the end of the input panics | `master` | `test_vec_bytes.rs` |
+| 4 | A `Vec<u8>` that starts inside a byte, or that has `bits`, reads wrong values | `master` | `test_vec_bytes.rs` |
+| 5 | A `Vec<u8>` with a `count` in a `read_all` list fails on valid input | `master` | `test_vec_bytes.rs` |
+| 6 | An `Lsb0` write of whole bytes that starts inside a byte does not read back | `master` | not fixed |
 
 The random types found 1, 3, 4 and 6. Bugs 2 and 5 come from a review of the code
 near those findings.
@@ -55,7 +57,6 @@ that byte, so the last element failed with `Incomplete`.
 
 ## 6. An `Lsb0` write inside a byte
 
-For little-endian `Lsb0` fields of 1, 8 and 7 bits, the input `[0xb5, 0xc7]` was
-written as `[0xda, 0xe3]`. The write of whole bytes did not use the bit order. The
-batched write of #701 gives the correct bytes, so the result depended on whether
-the fields were batched.
+For little-endian `Lsb0` fields of 1, 8 and 7 bits, the input `[0xb5, 0xc7]` is
+written as `[0xda, 0xe3]`. The write of whole bytes does not use the bit order. The
+test `a_plain_integer_mid_byte_keeps_its_wire_format` keeps these bytes.

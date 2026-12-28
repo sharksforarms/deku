@@ -1243,6 +1243,12 @@ fn emit_field_read(
             quote!(<#field_type as ::#crate_::DekuReader<'_, _>>)
         };
 
+        // The order that a `Vec<u8>` reads its bytes in where it starts inside a byte.
+        let byte_order = match field_bit_order {
+            Some(order) => super::gen_bit_order_from_str(order)?,
+            None => quote! { ::#crate_::ctx::Order::default() },
+        };
+
         if pad_id {
             if f.any_field_set() {
                 // TODO: This would be nice to point to the field
@@ -1255,14 +1261,14 @@ fn emit_field_read(
                 __deku_variant_id;
             }
         } else if let Some(field_count) = &f.count {
-            if is_vec_u8(&f.ty) {
+            if is_vec_u8(&f.ty) && !field_has_bits(f) {
                 quote! {
                     {
                         use core::borrow::Borrow;
                         #type_as_deku_read::from_reader_with_ctx
                         (
                             __deku_reader,
-                            ::#crate_::ctx::ReadExact(usize::try_from(*((#field_count).borrow()))?)
+                            (::#crate_::ctx::ReadExact(usize::try_from(*((#field_count).borrow()))?), #byte_order)
                         )?
                     }
                 }

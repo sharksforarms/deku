@@ -28,6 +28,12 @@
 - A `count` that is larger than the input can hold now fails with `Incomplete` for
   each `Vec`, `HashMap` and `HashSet`. Before, a read could panic or abort,
   because it reserved memory for the whole `count` first
+- A `Vec<u8>` with a `count` now uses its `bits` and its bit order. Before, one with
+  `bits` read whole bytes, and an `Msb0` one that started inside a byte read wrong
+  values
+- A `Vec<u8>` with a `count` now reads the last byte of a `read_all` list, and fails
+  with `Incomplete` after a seek past the end. Before, the first failed and the
+  second could panic or abort
 
 ### Other
 

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::error::NeedSize;
 use crate::impls::initial_capacity;
-use crate::reader::Reader;
+use crate::reader::{Leftover, Reader};
 use crate::writer::Writer;
 use crate::{DekuError, DekuWriter};
 use crate::{DekuReader, ctx::*};
@@ -15,6 +15,18 @@ impl DekuReader<'_, ReadExact> for Vec<u8> {
     fn from_reader_with_ctx<R: Read + Seek>(
         reader: &mut Reader<R>,
         exact: ReadExact,
+    ) -> Result<Self, DekuError>
+    where
+        Self: Sized,
+    {
+        Self::from_reader_with_ctx(reader, (exact, Order::default()))
+    }
+}
+
+impl DekuReader<'_, (ReadExact, Order)> for Vec<u8> {
+    fn from_reader_with_ctx<R: Read + Seek>(
+        reader: &mut Reader<R>,
+        (exact, order): (ReadExact, Order),
     ) -> Result<Self, DekuError>
     where
         Self: Sized,
@@ -33,12 +45,17 @@ impl DekuReader<'_, ReadExact> for Vec<u8> {
             .seek(SeekFrom::Start(pos))
             .map_err(|e| DekuError::Io(e.kind()))?;
 
-        if (end - pos) < exact.0 as u64 {
-            return Err(DekuError::Incomplete(NeedSize::new(exact.0 * 8)));
+        // A seek can go past the end. A byte that `try_end` read ahead is no
+        // longer in the inner reader.
+        let read_ahead = u64::from(matches!(reader.leftover, Some(Leftover::Byte(_))));
+        if end.saturating_sub(pos) + read_ahead < exact.0 as u64 {
+            return Err(DekuError::Incomplete(NeedSize::new(
+                exact.0.saturating_mul(8),
+            )));
         }
 
         let mut bytes = alloc::vec![0x00; exact.0];
-        let _ = reader.read_bytes(exact.0, &mut bytes, Order::Lsb0)?;
+        let _ = reader.read_bytes(exact.0, &mut bytes, order)?;
         Ok(bytes)
     }
 }

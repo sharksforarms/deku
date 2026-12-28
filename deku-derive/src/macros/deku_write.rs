@@ -582,6 +582,12 @@ fn emit_lsb_run_write(
         let value = quote! { (*(#object_prefix #field_ident) as u64) };
         let bits = field.bits;
         let mask = super::low_mask(bits);
+        checks.extend(super::trace_field(
+            &crate_,
+            "Writing",
+            &ident_str,
+            &field_ident,
+        ));
         // Every field keeps the assertions and the rejection its own write
         // performs, in field order. A field that fills its type cannot fail
         // the rejection. The write of a `u8` words it as the unordered write.
@@ -644,12 +650,12 @@ fn emit_bit_run_write(
         let shift = super::shift_of(&refs, offset, &crate_);
         let mask = field.mask(&crate_);
 
-        if cfg!(feature = "logging") {
-            let field_ident_str = field_ident.to_string();
-            traces.extend(
-                quote! { ::#crate_::log::trace!("Writing: {}.{}", #ident_str, #field_ident_str); },
-            );
-        }
+        traces.extend(super::trace_field(
+            &crate_,
+            "Writing",
+            &ident_str,
+            &field_ident,
+        ));
 
         let (assert, assert_eq) = write_assertions(f, start + offset, object_prefix, &ident_str);
         checks.extend(assert);
@@ -988,17 +994,10 @@ fn emit_field_write(
     let ident = &ident.to_string();
     let field_writer = &f.writer;
     let field_ident = f.get_ident(i, object_prefix.is_none());
-    let field_ident_str = field_ident.to_string();
 
     let (field_assert, field_assert_eq) = write_assertions(f, i, object_prefix, ident);
 
-    let trace_field_log = if cfg!(feature = "logging") {
-        quote! {
-            ::#crate_::log::trace!("Writing: {}.{}", #ident, #field_ident_str);
-        }
-    } else {
-        quote! {}
-    };
+    let trace_field_log = super::trace_field(&crate_, "Writing", ident, &field_ident);
 
     let field_write_func = if field_writer.is_some() {
         quote! { #field_writer }

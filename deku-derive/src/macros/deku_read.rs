@@ -654,11 +654,12 @@ fn emit_lsb_run_read(
     let total: usize = run.iter().map(|field| field.bits).sum();
     let bytes = total / 8;
     let run_ident = quote::format_ident!("__deku_lsb_run_{}", start);
-    let assertions = run_assertions(fields, start, run.len(), &ident.to_string());
+    let ident_str = ident.to_string();
+    let assertions = run_assertions(fields, start, run.len(), &ident_str);
 
     let mut idents = Vec::with_capacity(run.len());
     let mut internals = Vec::with_capacity(run.len());
-    let mut extracts = Vec::with_capacity(run.len());
+    let mut extracts = TokenStream::new();
     let mut fallback = TokenStream::new();
     let mut shift = 0usize;
     for (offset, field) in run.iter().enumerate() {
@@ -667,10 +668,15 @@ fn emit_lsb_run_read(
         let internal = gen_internal_field_ident(&field_ident);
         let ty = &field.ty;
         let mask = super::low_mask(field.bits);
-        extracts.push(if is_bool(ty) {
+        let trace = super::trace_field(&crate_, "Reading", &ident_str, &field_ident);
+        let extract = if is_bool(ty) {
             quote! { ((#run_ident >> #shift) & 1) != 0 }
         } else {
             quote! { ((#run_ident >> #shift) & #mask) as #ty }
+        };
+        extracts.extend(quote! {
+            #trace
+            let #internal = #extract;
         });
         let (_, read) = emit_field_read(input, start + offset, f, ident, false)?;
         fallback.extend(read);
@@ -687,7 +693,8 @@ fn emit_lsb_run_read(
                 ::#crate_::ctx::Order::Lsb0,
             )?;
             let #run_ident = u64::from_le_bytes(__deku_lsb_bytes);
-            (#(#extracts,)*)
+            #extracts
+            (#(#internals,)*)
         } else {
             #fallback
             (#(#internals,)*)
@@ -726,12 +733,7 @@ fn emit_byte_run_read(
         let internal = gen_internal_field_ident(&field_ident);
         let ty = &f.ty;
         let end = at + bytes;
-        let trace_field_log = if cfg!(feature = "logging") {
-            let field_ident_str = field_ident.to_string();
-            quote! { ::#crate_::log::trace!("Reading: {}.{}", #ident, #field_ident_str); }
-        } else {
-            quote! {}
-        };
+        let trace_field_log = super::trace_field(&crate_, "Reading", &ident, &field_ident);
         extracts.extend(quote! {
             #trace_field_log
             let #internal = {
@@ -821,12 +823,7 @@ fn emit_bit_run_read(
                 <#ty as ::#crate_::DekuBitField>::from_bit_run(#run_ident >> #shift)?
             },
         };
-        let trace_field_log = if cfg!(feature = "logging") {
-            let field_ident_str = field_ident.to_string();
-            quote! { ::#crate_::log::trace!("Reading: {}.{}", #ident_str, #field_ident_str); }
-        } else {
-            quote! {}
-        };
+        let trace_field_log = super::trace_field(&crate_, "Reading", &ident_str, &field_ident);
         extracts.extend(quote! {
             #trace_field_log
             let #internal = #extract;
@@ -1134,18 +1131,11 @@ fn emit_field_read(
 
     let ident = ident.to_string();
     let field_ident = f.get_ident(i, true);
-    let field_ident_str = field_ident.to_string();
     let internal_field_ident = gen_internal_field_ident(&field_ident);
 
     let (field_assert, field_assert_eq) = read_assertions(f, i, &ident);
 
-    let trace_field_log = if cfg!(feature = "logging") {
-        quote! {
-            ::#crate_::log::trace!("Reading: {}.{}", #ident, #field_ident_str);
-        }
-    } else {
-        quote! {}
-    };
+    let trace_field_log = super::trace_field(&crate_, "Reading", &ident, &field_ident);
 
     let magic_read = if let Some(magic) = &f.magic {
         emit_magic_read_lit(&crate_, magic)

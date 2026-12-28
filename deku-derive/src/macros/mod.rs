@@ -37,6 +37,16 @@ fn get_crate_name() -> Ident {
     Ident::new("deku", Span::call_site())
 }
 
+/// Keep per-field tracing identical for individual and batched operations.
+fn trace_field(crate_: &Ident, action: &str, ident: &str, field: &TokenStream) -> TokenStream {
+    if cfg!(feature = "logging") {
+        let field = field.to_string();
+        quote! { ::#crate_::log::trace!("{}: {}.{}", #action, #ident, #field); }
+    } else {
+        TokenStream::new()
+    }
+}
+
 /// Generate enum initialization TokenStream
 /// Cases:
 /// - No (non-temp) fields: `MyEnum {}`

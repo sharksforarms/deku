@@ -73,9 +73,11 @@ impl<T: Read> Read for NoSeek<T> {
 
     #[cfg(feature = "std")]
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
-        let n = self.inner.read_to_end(buf)?;
-        self.pos += n as u64;
-        Ok(n)
+        // read_to_end retains bytes appended before an I/O error.
+        let start = buf.len();
+        let result = self.inner.read_to_end(buf);
+        self.pos += (buf.len() - start) as u64;
+        result
     }
 
     #[cfg(feature = "std")]

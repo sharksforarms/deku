@@ -59,7 +59,12 @@ impl DekuReader<'_, ReadToEnd> for Vec<u8> {
         let mut bytes = Vec::new();
         let result = reader.as_mut().read_to_end(&mut bytes);
         reader.bits_read += bytes.len() * 8;
-        result.map_err(|e| DekuError::Io(e.kind()))?;
+        // Match try_end: EOF between complete bytes ends the collection.
+        if let Err(e) = result
+            && e.kind() != no_std_io::io::ErrorKind::UnexpectedEof
+        {
+            return Err(DekuError::Io(e.kind()));
+        }
         Ok(bytes)
     }
 }
@@ -256,17 +261,18 @@ mod tests {
     #[cfg(feature = "bits")]
     use crate::bitvec::{BitSlice, Msb0, bits};
     use rstest::rstest;
-    use std::io::Cursor;
+    use std::io::{Cursor, ErrorKind};
 
+    use crate::noseek::NoSeek;
     use crate::reader::Reader;
 
     use super::*;
 
-    struct ErrorReader;
+    struct ErrorReader(ErrorKind);
 
     impl no_std_io::io::Read for ErrorReader {
         fn read(&mut self, _buf: &mut [u8]) -> no_std_io::io::Result<usize> {
-            Err(no_std_io::io::ErrorKind::Other.into())
+            Err(self.0.into())
         }
     }
 
@@ -278,7 +284,7 @@ mod tests {
 
     #[test]
     fn read_all_propagates_errors_from_end_probe() {
-        let mut reader = Reader::new(ErrorReader);
+        let mut reader = Reader::new(ErrorReader(ErrorKind::Other));
         let limit = Limit::<u8, fn(&u8) -> bool>::end();
 
         let result = Vec::<u8>::from_reader_with_ctx(&mut reader, (limit, ()));
@@ -291,7 +297,7 @@ mod tests {
 
     #[test]
     fn read_to_end_propagates_errors() {
-        let mut reader = Reader::new(ErrorReader);
+        let mut reader = Reader::new(ErrorReader(ErrorKind::Other));
 
         let result = Vec::<u8>::from_reader_with_ctx(&mut reader, ReadToEnd);
 
@@ -301,39 +307,33 @@ mod tests {
         );
     }
 
-    struct PartialErrorReader {
-        reads: usize,
-    }
+    #[test]
+    fn read_to_end_accepts_explicit_eof_between_bytes() {
+        for input in [&[][..], &[0xaa, 0xbb]] {
+            let stream = input.chain(ErrorReader(ErrorKind::UnexpectedEof));
+            let mut reader = Reader::new(NoSeek::new(stream));
 
-    impl no_std_io::io::Read for PartialErrorReader {
-        fn read(&mut self, buf: &mut [u8]) -> no_std_io::io::Result<usize> {
-            if self.reads == 0 {
-                self.reads += 1;
-                buf[0] = 0xaa;
-                Ok(1)
-            } else {
-                Err(no_std_io::io::ErrorKind::Other.into())
-            }
-        }
-    }
+            let bytes = Vec::<u8>::from_reader_with_ctx(&mut reader, ReadToEnd).unwrap();
 
-    impl no_std_io::io::Seek for PartialErrorReader {
-        fn seek(&mut self, _pos: no_std_io::io::SeekFrom) -> no_std_io::io::Result<u64> {
-            Ok(0)
+            assert_eq!(bytes, input);
+            assert_eq!(reader.bits_read, input.len() * 8);
+            assert_eq!(
+                reader.as_mut().stream_position().unwrap(),
+                input.len() as u64
+            );
         }
     }
 
     #[test]
     fn read_to_end_keeps_bits_read_after_partial_error() {
-        let mut reader = Reader::new(PartialErrorReader { reads: 0 });
+        let stream = [0xaa].as_slice().chain(ErrorReader(ErrorKind::Other));
+        let mut reader = Reader::new(NoSeek::new(stream));
 
         let result = Vec::<u8>::from_reader_with_ctx(&mut reader, ReadToEnd);
 
-        assert_eq!(
-            result,
-            Err(crate::DekuError::Io(no_std_io::io::ErrorKind::Other))
-        );
+        assert_eq!(result, Err(DekuError::Io(ErrorKind::Other)));
         assert_eq!(reader.bits_read, 8);
+        assert_eq!(reader.as_mut().stream_position().unwrap(), 1);
     }
 
     /// What a reader holds before the read to the end.

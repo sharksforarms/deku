@@ -267,3 +267,54 @@ fn writer_assertions_see_the_preceding_write() {
     assert_eq!(Msb { a: 1, b: 2 }.to_bytes().unwrap(), [1, 0x20]);
     assert_eq!(Lsb { a: 1, b: 2 }.to_bytes().unwrap(), [1, 2]);
 }
+
+#[test]
+fn earlier_writes_precede_later_assertions() {
+    let msb = Batched {
+        opcode: 18,
+        offset: 5,
+        link: 2,
+    };
+    let lsb = LsbBatched {
+        offset: 1,
+        opcode: 0xea,
+    };
+    for result in [msb.to_slice(&mut []), lsb.to_slice(&mut [])] {
+        assert_eq!(
+            result,
+            Err(DekuError::Io(deku::no_std_io::ErrorKind::WriteZero))
+        );
+    }
+
+    // A failing assertion leaves the preceding complete bytes in the output.
+    let mut buf = [0xff; 4];
+    assert!(matches!(
+        lsb.to_slice(&mut buf),
+        Err(DekuError::Assertion(_))
+    ));
+    assert_eq!(buf, [1, 0, 0, 0xff]);
+}
+
+#[test]
+fn leading_padding_is_written_before_the_assertion() {
+    #[derive(DekuWrite)]
+    #[deku(endian = "big")]
+    struct Padded {
+        #[deku(bits = 4, seek_from_current = "0")]
+        lead: u8,
+        #[deku(pad_bits_before = "4", bits = 4, assert_eq = "0")]
+        value: u8,
+        #[deku(bits = 4)]
+        tail: u8,
+    }
+
+    let packet = Padded {
+        lead: 1,
+        value: 1,
+        tail: 2,
+    };
+    assert_eq!(
+        packet.to_slice(&mut []),
+        Err(DekuError::Io(deku::no_std_io::ErrorKind::WriteZero))
+    );
+}

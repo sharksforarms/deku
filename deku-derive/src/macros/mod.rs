@@ -832,19 +832,28 @@ fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
 }
 
 /// What a run serves.
+#[cfg(feature = "bits")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunUse {
-    /// A read checks the assertions of a run once it has read all of it, so
-    /// a field with an assertion ends its run: on input too short for the
-    /// fields after it, the assertion fails first, as it does outside a run.
+    /// The assertion runs after the read, so the asserted field must be last.
     Read,
-    #[cfg(feature = "bits")]
+    /// The assertion runs before the write, so the asserted field must be first.
     Write,
 }
 
-/// True for a field with an assertion that ends a run of `run_use`.
-fn ends_run(f: &FieldData, run_use: RunUse) -> bool {
-    run_use == RunUse::Read && (f.assert.is_some() || f.assert_eq.is_some())
+fn has_assertion(f: &FieldData) -> bool {
+    f.assert.is_some() || f.assert_eq.is_some()
+}
+
+/// Keep earlier writes (including leading padding) before the assertion,
+/// and trailing read padding after it, even when one of those operations fails.
+#[cfg(feature = "bits")]
+fn split_before_assertion(f: &FieldData, run_use: RunUse, first: bool) -> bool {
+    has_assertion(f)
+        && match run_use {
+            RunUse::Read => f.pad_bits_after.is_some(),
+            RunUse::Write => !first || f.pad_bits_before.is_some(),
+        }
 }
 
 /// Groups adjacent fields that a little-endian `Lsb0` run can serve, keyed
@@ -869,6 +878,9 @@ pub(crate) fn plan_lsb_runs(
         let mut run = Vec::new();
         let mut total = 0;
         for &f in &fields.fields[i..] {
+            if split_before_assertion(f, run_use, run.is_empty()) {
+                break;
+            }
             // A plain integer uses write_bytes, whose handling of pending
             // bits differs from an explicit full-width Lsb0 bit write.
             if run_use == RunUse::Write && total % 8 != 0 && f.bits.is_none() {
@@ -882,7 +894,7 @@ pub(crate) fn plan_lsb_runs(
             }
             total += field.bits;
             run.push(field);
-            if ends_run(f, run_use) {
+            if run_use == RunUse::Read && has_assertion(f) {
                 break;
             }
         }
@@ -927,8 +939,7 @@ pub(crate) fn plan_bit_runs(
         let mut j = i;
         while j < fields.len() {
             let f = fields.fields[j];
-            // The field's own read checks its assertion before skipping padding.
-            if ends_run(f, run_use) && f.pad_bits_after.is_some() {
+            if split_before_assertion(f, run_use, run.is_empty()) {
                 break;
             }
             let Some(field) = run_field(input, f) else {
@@ -941,7 +952,7 @@ pub(crate) fn plan_bit_runs(
             floor += bits;
             run.push(field);
             j += 1;
-            if ends_run(f, run_use) {
+            if run_use == RunUse::Read && has_assertion(f) {
                 break;
             }
         }
@@ -1063,10 +1074,7 @@ pub(crate) fn plan_read_runs(
         let mut total = first;
         let mut widths = vec![first];
         let mut j = i + 1;
-        while j < fields.len()
-            && !runs.contains_key(&j)
-            && !ends_run(fields.fields[j - 1], RunUse::Read)
-        {
+        while j < fields.len() && !runs.contains_key(&j) && !has_assertion(fields.fields[j - 1]) {
             let Some((bytes, field_endian)) = byte_run_field(input, fields.fields[j]) else {
                 break;
             };
@@ -1446,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn an_asserted_field_ends_a_read_run_only() {
+    fn an_asserted_field_ends_a_read_run_and_starts_a_write_run() {
         let src = r#"#[deku(endian = "big")] struct Test {
             #[deku(bits = 4)] a: u8,
             #[deku(bits = 4, assert = "*b < 9")] b: u8,
@@ -1458,7 +1466,7 @@ mod tests {
         let data = DekuData::from_input(src.parse().unwrap()).unwrap();
         let fields = data.data.as_ref().take_struct().unwrap();
         let runs = sorted(plan_bit_runs(&data, &fields, false, RunUse::Write));
-        assert_eq!(runs, vec![(0, vec![4, 4, 4, 4])]);
+        assert_eq!(runs, vec![(1, vec![4, 4, 4])]);
     }
 
     /// Every attribute that must keep a field out of a run. Two fields that would

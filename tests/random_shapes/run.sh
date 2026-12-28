@@ -5,6 +5,9 @@
 #
 # It writes the findings to report.log and the compile errors to errors.log.
 # It exits with 1 if there are any.
+#
+# For example, `run.sh 1 24 50 300` checks 24 programs of 50 types with 300 inputs
+# each. A finding such as `s7_12` is type 12 of seed 7, in src/bin/seed_7.rs.
 set -euo pipefail
 cd "$(dirname "$0")"
 first=$1 programs=$2 shapes=$3 inputs=$4

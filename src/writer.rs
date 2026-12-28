@@ -759,7 +759,8 @@ mod tests {
 #[derive(Debug)]
 pub struct SliceWriter<'a> {
     bytes: &'a mut [u8],
-    position: usize,
+    // Like Cursor, allow seeks beyond the addressable slice range.
+    position: u64,
 }
 
 impl<'a> SliceWriter<'a> {
@@ -773,24 +774,23 @@ impl<'a> SliceWriter<'a> {
 impl no_std_io::io::Write for SliceWriter<'_> {
     #[inline(always)]
     fn write(&mut self, buf: &[u8]) -> no_std_io::io::Result<usize> {
-        let start = self.position.min(self.bytes.len());
+        let start = self.position.min(self.bytes.len() as u64) as usize;
         let length = buf.len().min(self.bytes.len() - start);
         self.bytes[start..start + length].copy_from_slice(&buf[..length]);
-        self.position += length;
+        self.position += length as u64;
         Ok(length)
     }
 
     #[inline(always)]
     fn write_all(&mut self, buf: &[u8]) -> no_std_io::io::Result<()> {
-        let start = self.position;
-        match self
-            .bytes
-            .get_mut(start..)
+        match usize::try_from(self.position)
+            .ok()
+            .and_then(|start| self.bytes.get_mut(start..))
             .and_then(|rest| rest.get_mut(..buf.len()))
         {
             Some(slot) => {
                 slot.copy_from_slice(buf);
-                self.position = start + buf.len();
+                self.position += buf.len() as u64;
                 Ok(())
             }
             // As `Cursor` does, a write that does not fit fills what it can.
@@ -823,18 +823,13 @@ impl SliceWriter<'_> {
 impl no_std_io::io::Seek for SliceWriter<'_> {
     fn seek(&mut self, position: no_std_io::io::SeekFrom) -> no_std_io::io::Result<u64> {
         use no_std_io::io::{ErrorKind, SeekFrom};
-        let (base, offset) = match position {
-            SeekFrom::Start(at) => {
-                self.position = usize::try_from(at).map_err(|_| ErrorKind::InvalidInput)?;
-                return Ok(at);
-            }
-            SeekFrom::End(offset) => (self.bytes.len(), offset),
-            SeekFrom::Current(offset) => (self.position, offset),
-        };
-        let base = i64::try_from(base).map_err(|_| ErrorKind::InvalidInput)?;
-        let at = base.checked_add(offset).ok_or(ErrorKind::InvalidInput)?;
-        self.position = usize::try_from(at).map_err(|_| ErrorKind::InvalidInput)?;
-        Ok(self.position as u64)
+        self.position = match position {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(offset) => (self.bytes.len() as u64).checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        }
+        .ok_or(ErrorKind::InvalidInput)?;
+        Ok(self.position)
     }
 }
 
@@ -861,6 +856,12 @@ mod slice_writer_tests {
             &|w| format!("{:?}", w.write_all(&[]).is_ok()),
             &|w| format!("{:?}", w.seek(SeekFrom::Current(-1)).ok()),
             &|w| format!("{:?}", w.seek(SeekFrom::Current(-30)).is_err()),
+            &|w| format!("{:?}", w.seek(SeekFrom::Start(u64::MAX)).ok()),
+            &|w| format!("{:?}", w.seek(SeekFrom::Current(1)).is_err()),
+            &|w| format!("{:?}", w.stream_position().ok()),
+            &|w| format!("{:?}", w.seek(SeekFrom::Current(i64::MIN)).ok()),
+            &|w| format!("{:?}", w.seek(SeekFrom::Current(1)).ok()),
+            &|w| format!("{:?}", w.seek(SeekFrom::Current(i64::MIN)).ok()),
         ];
         let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
         {

@@ -99,3 +99,17 @@ fn test_to_slice_counts_unaligned_writes_with_unaligned_end() {
     assert_eq!(bytes, out);
     assert_eq!(bytes.len(), amt_written);
 }
+
+#[test]
+fn to_slice_can_seek_back_from_a_position_above_i64_max() {
+    #[derive(DekuWrite)]
+    #[deku(seek_from_start = "1u64 << 63")]
+    struct Packet {
+        #[deku(seek_from_current = "i64::MIN")]
+        byte: u8,
+    }
+
+    let mut buf = [0];
+    assert_eq!(Packet { byte: 0x55 }.to_slice(&mut buf), Ok(1));
+    assert_eq!(buf, [0x55]);
+}

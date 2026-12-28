@@ -249,7 +249,9 @@ assert_eq!(
 # #[cfg(not(feature = "bits"))]
 # fn main() {}
 ```
-With endian-ness:
+With endian-ness. A big-endian `lsb` field of more than 8 bits is written 8 bits
+at a time from its most significant bit, and its low `bits % 8` bits last. The
+13-bit `offset` of `0x1001` below is `0x80`, then the low 5 bits `0b00001`:
 ```rust
 # use core::convert::{TryInto, TryFrom};
 # use deku::prelude::*;
@@ -282,7 +284,7 @@ pub struct Child {
 
 # #[cfg(all(feature = "alloc", feature = "bits"))]
 # fn main() {
-let data = vec![0x10, 0x81, 0xAB, 0b10010110];
+let data = vec![0x80, 0x81, 0xAB, 0b10010110];
 let big_endian = BigEndian::try_from(data.as_ref()).unwrap();
 assert_eq!(
     big_endian,

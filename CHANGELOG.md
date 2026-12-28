@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- A big-endian `Lsb0` field of more than 8 bits and fewer bits than its type is
+  now written 8 bits at a time from its most significant bit, with the low
+  `bits % 8` bits last, and read the same way. Before, the read could give a value
+  wider than the field, and the write lost bits, so most values did not read back
+
 ### Fixed
 
 - Allow `assert` and `assert_eq` on a `temp` field with a `temp_value`, and
@@ -9,6 +16,9 @@
   before the field's assertions. Move checks that guard the calculation to
   earlier fields.
   ([#717](https://github.com/sharksforarms/deku/pull/717))
+- `Writer`: a change of bit order inside a byte now writes the bits where the
+  reader reads them. `Msb0` bits fill the free bits of the byte from the top, and
+  `Lsb0` bits fill them from the bottom. Before, most such writes did not read back
 
 ### Other
 

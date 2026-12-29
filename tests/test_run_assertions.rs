@@ -296,6 +296,33 @@ fn earlier_writes_precede_later_assertions() {
 }
 
 #[test]
+fn earlier_msb0_writes_precede_later_width_errors() {
+    #[derive(DekuWrite)]
+    #[deku(endian = "big")]
+    struct Packet {
+        #[deku(assert_eq = "1")]
+        first: u8,
+        #[deku(bits = 4)]
+        second: u8,
+    }
+
+    let packet = Packet {
+        first: 1,
+        second: 16,
+    };
+    assert_eq!(
+        packet.to_slice(&mut []),
+        Err(DekuError::Io(deku::no_std_io::ErrorKind::WriteZero))
+    );
+    let mut output = [0xee];
+    assert!(matches!(
+        packet.to_slice(&mut output),
+        Err(DekuError::InvalidParam(_))
+    ));
+    assert_eq!(output, [1]);
+}
+
+#[test]
 fn leading_padding_is_written_before_the_assertion() {
     #[derive(DekuWrite)]
     #[deku(endian = "big")]

@@ -640,6 +640,10 @@ fn emit_bit_run_write(
 
     let mut traces = TokenStream::new();
     let mut checks = TokenStream::new();
+    // Allowing an assertion to start a run can defer a write that used
+    // to happen before a later field's width error.
+    let starts_with_assertion = super::has_assertion(fields.fields[start]);
+    let mut fits: Vec<TokenStream> = Vec::new();
     let mut terms = Vec::with_capacity(run.len());
     let mut widths = Vec::with_capacity(run.len());
     for (offset, field) in run.iter().enumerate() {
@@ -671,10 +675,14 @@ fn emit_bit_run_write(
                 // Every field keeps the rejection its own write performed.
                 // Where it fills its type this folds away at compile time.
                 if *can_overflow {
-                    let ordered = *ordered;
-                    checks.extend(quote! {
-                        ::#crate_::writer::check_bit_size::<#ordered>(#value, #bits)?;
-                    });
+                    if starts_with_assertion {
+                        let mask = super::low_mask(*bits);
+                        fits.push(quote! { #value <= #mask });
+                    } else {
+                        checks.extend(quote! {
+                            ::#crate_::writer::check_bit_size::<#ordered>(#value, #bits)?;
+                        });
+                    }
                 }
                 value
             }
@@ -738,7 +746,7 @@ fn emit_bit_run_write(
         }
     };
 
-    if !needs_fallback(run) {
+    if !needs_fallback(run) && fits.is_empty() {
         return Ok(batched);
     }
 
@@ -755,8 +763,13 @@ fn emit_bit_run_write(
         )?);
     }
     let batch = batch_condition(run, &crate_);
+    let fits = if fits.is_empty() {
+        quote! { true }
+    } else {
+        quote! { #(#fits)&&* }
+    };
     Ok(quote! {
-        if const { #batch } {
+        if const { #batch } && #fits {
             #batched
         } else {
             #fallback

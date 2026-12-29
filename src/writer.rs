@@ -116,7 +116,7 @@ impl<W: Write + Seek> Writer<W> {
     /// a struct written `Lsb0` is followed by one written `Msb0`.
     ///
     /// Equivalent to `write_bits_order(.., Order::Msb0)` over the same bits, but
-    /// the value never becomes a `BitSlice`: whole bytes leave in one `write_all`
+    /// the value never becomes a `BitSlice`: whole bytes leave in one write
     /// instead of one call per byte, and the leftover is a byte and a length
     /// rather than a `BoundedBitVec` rebuilt bit by bit.
     #[inline]
@@ -145,8 +145,16 @@ impl<W: Write + Seek> Writer<W> {
             // The low `whole` bytes of the big-endian bytes, with no loop of
             // shifts for the compiler to keep or unroll.
             let bytes = (acc >> rest).to_be_bytes();
-            self.inner.write_all(&bytes[bytes.len() - whole..])?;
-            self.bits_written += whole * 8;
+            let bits_before = self.bits_written;
+            if let Err(error) = self.write_run_bytes_inner(&bytes[bytes.len() - whole..]) {
+                // A complete byte from the old leftover may already be in
+                // the stream. Do not leave those same bits pending.
+                if self.bits_written != bits_before {
+                    self.leftover.0.clear();
+                    self.leftover.1 = Order::Msb0;
+                }
+                return Err(error);
+            }
         }
 
         if rest == 0 {
@@ -481,21 +489,35 @@ impl<W: Write + Seek> Writer<W> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn write_lsb_run(&mut self, buf: &[u8]) -> Result<(), DekuError> {
+        self.write_run_bytes(buf)
+    }
+
+    /// Write whole bytes from an aligned bit run and track partial failures.
+    #[cfg(feature = "bits")]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn write_run_bytes(&mut self, buf: &[u8]) -> Result<(), DekuError> {
         debug_assert!(self.is_aligned());
         #[cfg(feature = "logging")]
         log::trace!("writing {} bytes", buf.len());
 
+        self.write_run_bytes_inner(buf)
+    }
+
+    #[cfg(feature = "bits")]
+    #[inline(always)]
+    fn write_run_bytes_inner(&mut self, buf: &[u8]) -> Result<(), DekuError> {
         let result = self.inner.write(buf);
         if matches!(result, Ok(n) if n == buf.len()) {
             self.bits_written += buf.len() * 8;
             return Ok(());
         }
-        self.finish_lsb_run(buf, result)
+        self.finish_write_run(buf, result)
     }
 
     #[cfg(feature = "bits")]
     #[cold]
-    fn finish_lsb_run(
+    fn finish_write_run(
         &mut self,
         mut buf: &[u8],
         mut result: no_std_io::io::Result<usize>,

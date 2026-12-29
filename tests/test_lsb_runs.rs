@@ -259,6 +259,26 @@ struct Pair {
     b: u16,
 }
 
+#[derive(Debug, DekuRead, DekuWrite)]
+#[deku(endian = "big")]
+struct MsbPair {
+    #[deku(bits = 8, assert_eq = "1")]
+    a: u8,
+    #[deku(bits = 8)]
+    b: u16,
+}
+
+#[derive(Debug, DekuWrite)]
+#[deku(endian = "big")]
+struct MsbPartialRun {
+    #[deku(bits = 8)]
+    a: u8,
+    #[deku(bits = 8)]
+    b: u8,
+    #[deku(bits = 4)]
+    c: u8,
+}
+
 #[test]
 fn a_late_width_error_preserves_earlier_writes_and_errors() {
     let pair = Pair { a: 1, b: 256 };
@@ -398,6 +418,42 @@ fn a_partial_write_counts_bytes_before_write_zero() {
     let pair = Pair { a: 1, b: 2 };
     assert_eq!(
         pair.to_writer(&mut writer, ()),
+        Err(DekuError::Io(ErrorKind::WriteZero))
+    );
+    assert_eq!(writer.bits_written, 8);
+    assert_eq!(writer.stream_position().unwrap(), 1);
+    assert_eq!(buf, [1]);
+}
+
+#[test]
+fn an_msb0_partial_write_counts_bytes_before_an_io_error() {
+    requests::assert_write_requests(&MsbPair { a: 1, b: 2 }, &[2]);
+    let mut output = NoSeek::new(ShortIo {
+        calls: 0,
+        inner: Vec::new(),
+    });
+    let mut writer = Writer::new(&mut output);
+    let pair = MsbPair { a: 1, b: 2 };
+    assert_eq!(
+        pair.to_writer(&mut writer, ()),
+        Err(DekuError::Io(ErrorKind::Other))
+    );
+    assert_eq!(writer.bits_written, 8);
+    assert_eq!(writer.stream_position().unwrap(), 1);
+
+    MsbPair { a: 1, b: 4 }.to_writer(&mut writer, ()).unwrap();
+    assert_eq!(writer.bits_written, 24);
+    assert_eq!(writer.stream_position().unwrap(), 3);
+    assert_eq!(output.get_ref().inner, [1, 1, 4]);
+}
+
+#[test]
+fn an_msb0_non_byte_aligned_run_counts_bytes_before_write_zero() {
+    let mut buf = [0xee];
+    let mut writer = Writer::new(deku::writer::SliceWriter::new(&mut buf));
+    let value = MsbPartialRun { a: 1, b: 2, c: 3 };
+    assert_eq!(
+        value.to_writer(&mut writer, ()),
         Err(DekuError::Io(ErrorKind::WriteZero))
     );
     assert_eq!(writer.bits_written, 8);

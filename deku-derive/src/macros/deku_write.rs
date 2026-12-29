@@ -726,7 +726,7 @@ fn emit_bit_run_write(
             let skip = 8 - bytes;
             quote! {
                 if __deku_writer.is_aligned() {
-                    __deku_writer.write_bytes(&__deku_bit_run.to_be_bytes()[#skip..])?;
+                    __deku_writer.write_run_bytes(&__deku_bit_run.to_be_bytes()[#skip..])?;
                 } else
             }
         }

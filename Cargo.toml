@@ -41,7 +41,7 @@ hexlit = "0.5.5"
 criterion = "0.8.2"
 alloc_counter = "0.0.4"
 trybuild = "1.0.126"
-rustc-hash = "=2.1.4"
+rustc-hash = "=2.1.5"
 env_logger = "0.11.12"
 assert_hex = "0.4.1"
 log = { version = "0.4.35" }

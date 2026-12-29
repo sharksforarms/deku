@@ -752,7 +752,7 @@ fn emit_byte_run_read(
     let read = quote! {
         let #endian: ::#crate_::ctx::Endian = #endian_value;
         let mut #buffer = [0u8; #total];
-        __deku_reader.read_bytes_const_into::<#total>(&mut #buffer, ::#crate_::ctx::Order::default())?;
+        __deku_reader.read_run_bytes(&mut #buffer)?;
         #extracts
         #assertions
     };
@@ -840,11 +840,7 @@ fn emit_bit_run_read(
             quote! {
                 if __deku_reader.leftover.is_none() {
                     let mut __deku_run_bytes = [0u8; 8];
-                    __deku_reader.read_bytes_const_into::<#bytes>(
-                        ::core::convert::TryInto::try_into(&mut __deku_run_bytes[#skip..])
-                            .expect("a run of whole bytes"),
-                        ::#crate_::ctx::Order::Msb0,
-                    )?;
+                    __deku_reader.read_run_bytes(&mut __deku_run_bytes[#skip..])?;
                     u64::from_be_bytes(__deku_run_bytes)
                 } else {
                     __deku_reader.read_bits_uint_msb0(#total)?

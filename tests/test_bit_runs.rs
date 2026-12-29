@@ -840,3 +840,55 @@ fn a_run_of_whole_bytes_reads_the_same_aligned_or_not() {
         assert_eq!(after.to_bytes().unwrap(), data, "seed {seed}");
     }
 }
+
+#[test]
+fn partial_msb0_runs_count_the_consumed_prefix() {
+    use deku::no_std_io::Seek;
+    use deku::noseek::NoSeek;
+
+    #[derive(DekuRead)]
+    #[deku(endian = "big")]
+    struct Aligned {
+        #[deku(bits = 4)]
+        _first: u8,
+        #[deku(bits = 4)]
+        _second: u8,
+        #[deku(assert_eq = "1")]
+        _last: u8,
+    }
+
+    #[derive(DekuRead)]
+    #[deku(endian = "big")]
+    struct Narrow {
+        _first: u8,
+        #[deku(bits = 4, assert_eq = "1")]
+        _last: u8,
+    }
+
+    #[derive(DekuRead)]
+    #[deku(endian = "big")]
+    struct Wide {
+        _first: u8,
+        #[deku(bits = 51, assert_eq = "1")]
+        _last: u64,
+    }
+
+    fn check<T: for<'a> DekuReader<'a>>() {
+        for probe in [false, true] {
+            let mut reader = Reader::new(NoSeek::new(&[0x12][..]));
+            if probe {
+                assert!(!reader.try_end().unwrap());
+            }
+            assert!(matches!(
+                T::from_reader_with_ctx(&mut reader, ()),
+                Err(DekuError::Incomplete(_))
+            ));
+            assert_eq!(reader.bits_read, 8);
+            assert_eq!(reader.stream_position().unwrap(), 1);
+        }
+    }
+
+    check::<Aligned>();
+    check::<Narrow>();
+    check::<Wide>();
+}

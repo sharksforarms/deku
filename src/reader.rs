@@ -539,6 +539,9 @@ impl<R: Read + Seek> Reader<R> {
     #[cfg(feature = "bits")]
     pub fn read_bits_uint_msb0(&mut self, amt: usize) -> Result<u64, DekuError> {
         debug_assert!((1..=64).contains(&amt));
+        if self.leftover.is_none() && amt.is_multiple_of(8) {
+            return self.read_bits_uint_msb0_aligned_bytes(amt);
+        }
         if amt <= NARROW_BITS {
             self.read_bits_uint_msb0_narrow(amt)
         } else {
@@ -554,11 +557,29 @@ impl<R: Read + Seek> Reader<R> {
     #[cfg(feature = "bits")]
     pub fn read_bits_uint_msb0_const<const N: usize>(&mut self) -> Result<u64, DekuError> {
         const { assert!(N >= 1 && N <= 64) };
+        if N.is_multiple_of(8) && self.leftover.is_none() {
+            return self.read_bits_uint_msb0_aligned_bytes(N);
+        }
         if N <= NARROW_BITS {
             self.read_bits_uint_msb0_narrow_inlined(N)
         } else {
             self.read_bits_uint_msb0_wide(N)
         }
+    }
+
+    /// Read an aligned byte-sized integer with a single `read_exact` call.
+    #[inline]
+    #[cfg(feature = "bits")]
+    fn read_bits_uint_msb0_aligned_bytes(&mut self, amt: usize) -> Result<u64, DekuError> {
+        debug_assert!(amt.is_multiple_of(8));
+        debug_assert!((1..=64).contains(&amt));
+        debug_assert!(self.leftover.is_none());
+
+        let mut bytes = [0u8; 8];
+        let byte_len = amt / 8;
+        self.read_exact_or_incomplete(&mut bytes[..byte_len], amt)?;
+        self.bits_read += amt;
+        Ok(u64::from_be_bytes(bytes) >> (64 - amt))
     }
 
     /// Use a `u64` accumulator for reads of up to [`NARROW_BITS`] bits.

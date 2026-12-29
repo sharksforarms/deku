@@ -204,6 +204,10 @@ impl<W: Write + Seek> Writer<W> {
             "each bit field width must be in 1..=64"
         );
 
+        if self.can_write_bits_uint_msb0() {
+            return self.write_bits_uint_msb0(value, total);
+        }
+
         let mut consumed = 0usize;
         for &amt in widths {
             let shift = total - consumed - amt;
@@ -239,18 +243,23 @@ impl<W: Write + Seek> Writer<W> {
         reverse: bool,
     ) -> Result<(), DekuError> {
         let full_chunks = bits.len() / 8;
-        if reverse {
-            for chunk in (0..full_chunks).rev() {
+        // Avoid one `write_all` call per byte for packed fields. Batching also
+        // keeps the reverse-order path efficient without allocating a Vec.
+        let mut bytes = [0u8; 64];
+        let mut written = 0usize;
+        while written < full_chunks {
+            let count = core::cmp::min(bytes.len(), full_chunks - written);
+            for (offset, byte) in bytes[..count].iter_mut().enumerate() {
+                let chunk = if reverse {
+                    full_chunks - written - offset - 1
+                } else {
+                    written + offset
+                };
                 let start = chunk * 8;
-                let byte = bits.subslice(start, start + 8);
-                self.inner.write_all(&[byte.load_be::<u8>()])?;
+                *byte = bits.subslice(start, start + 8).load_be::<u8>();
             }
-        } else {
-            for chunk in 0..full_chunks {
-                let start = chunk * 8;
-                let byte = bits.subslice(start, start + 8);
-                self.inner.write_all(&[byte.load_be::<u8>()])?;
-            }
+            self.inner.write_all(&bytes[..count])?;
+            written += count;
         }
         self.bits_written += full_chunks * 8;
         Ok(())

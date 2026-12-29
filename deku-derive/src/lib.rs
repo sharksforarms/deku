@@ -956,7 +956,6 @@ impl FieldData {
     pub fn any_field_set_incompatible_with_byte_run(&self) -> bool {
         Self {
             endian: None,
-            #[cfg(feature = "bits")]
             bit_order: None,
             update: None,
             assert: None,

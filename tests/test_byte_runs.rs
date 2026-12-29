@@ -363,3 +363,17 @@ fn partial_byte_run_reads_keep_reader_and_stream_in_sync() {
         assert_eq!(reader.stream_position().unwrap(), 2);
     }
 }
+
+#[test]
+fn explicit_msb_order_keeps_whole_byte_fields_batched() {
+    #[derive(DekuRead)]
+    #[deku(endian = "big")]
+    struct Pair {
+        #[deku(bit_order = "msb")]
+        first: u8,
+        second: u8,
+    }
+
+    let pair = requests::assert_read_requests::<Pair>(&[1, 2], &[2]);
+    assert_eq!((pair.first, pair.second), (1, 2));
+}

@@ -539,9 +539,6 @@ impl<R: Read + Seek> Reader<R> {
     #[cfg(feature = "bits")]
     pub fn read_bits_uint_msb0(&mut self, amt: usize) -> Result<u64, DekuError> {
         debug_assert!((1..=64).contains(&amt));
-        if self.leftover.is_none() && amt.is_multiple_of(8) {
-            return self.read_bits_uint_msb0_aligned_bytes(amt);
-        }
         if amt <= NARROW_BITS {
             self.read_bits_uint_msb0_narrow(amt)
         } else {
@@ -557,29 +554,11 @@ impl<R: Read + Seek> Reader<R> {
     #[cfg(feature = "bits")]
     pub fn read_bits_uint_msb0_const<const N: usize>(&mut self) -> Result<u64, DekuError> {
         const { assert!(N >= 1 && N <= 64) };
-        if N.is_multiple_of(8) && self.leftover.is_none() {
-            return self.read_bits_uint_msb0_aligned_bytes(N);
-        }
         if N <= NARROW_BITS {
             self.read_bits_uint_msb0_narrow_inlined(N)
         } else {
             self.read_bits_uint_msb0_wide(N)
         }
-    }
-
-    /// Read an aligned byte-sized integer with a single `read_exact` call.
-    #[inline]
-    #[cfg(feature = "bits")]
-    fn read_bits_uint_msb0_aligned_bytes(&mut self, amt: usize) -> Result<u64, DekuError> {
-        debug_assert!(amt.is_multiple_of(8));
-        debug_assert!((1..=64).contains(&amt));
-        debug_assert!(self.leftover.is_none());
-
-        let mut bytes = [0u8; 8];
-        let byte_len = amt / 8;
-        self.read_exact_or_incomplete(&mut bytes[..byte_len], amt)?;
-        self.bits_read += amt;
-        Ok(u64::from_be_bytes(bytes) >> (64 - amt))
     }
 
     /// Use a `u64` accumulator for reads of up to [`NARROW_BITS`] bits.
@@ -797,6 +776,15 @@ impl<R: Read + Seek> Reader<R> {
         match self.leftover {
             Some(Leftover::Byte(byte)) => self.read_bytes_leftover(buf, byte, amt),
             #[cfg(feature = "bits")]
+            Some(Leftover::Bits(ref bits))
+                if _order == Order::Msb0 && (1..8).contains(&bits.len()) =>
+            {
+                let bit_len = bits.len();
+                let carry = bits.as_bitslice().load_be::<u8>() << (8 - bit_len);
+                self.leftover = None;
+                self.read_bytes_msb0_leftover(buf, amt, carry, bit_len)
+            }
+            #[cfg(feature = "bits")]
             Some(Leftover::Bits(_)) => {
                 self.read_bits_into_bytes(&mut buf[..amt], amt * 8, _order)?;
                 if _order == Order::Lsb0 {
@@ -806,6 +794,31 @@ impl<R: Read + Seek> Reader<R> {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// Read an unaligned MSB-first byte run by shifting whole bytes instead of
+    /// routing every output bit through `read_bits_into`.
+    #[cfg(feature = "bits")]
+    fn read_bytes_msb0_leftover(
+        &mut self,
+        buf: &mut [u8],
+        amt: usize,
+        mut carry: u8,
+        bits: usize,
+    ) -> Result<ReaderRet, DekuError> {
+        debug_assert!((1..8).contains(&bits));
+        self.read_exact_or_incomplete(&mut buf[..amt], amt * 8)?;
+        for byte in &mut buf[..amt] {
+            let input = *byte;
+            *byte = carry | (input >> bits);
+            carry = input << (8 - bits);
+        }
+
+        self.leftover = Some(Leftover::Bits(crate::BoundedBitVec::from_msb0_byte(
+            carry, bits,
+        )));
+        self.bits_read += amt * 8;
+        Ok(ReaderRet::Bytes)
     }
 
     fn read_bytes_leftover(

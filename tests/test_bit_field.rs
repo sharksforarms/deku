@@ -462,6 +462,42 @@ impl DekuBitField for Nibble {
     }
 }
 
+#[test]
+fn an_asserted_field_writes_before_a_fallible_bit_field() {
+    use deku::no_std_io::ErrorKind;
+
+    #[derive(DekuWrite)]
+    #[deku(endian = "big")]
+    struct Packet {
+        #[deku(assert_eq = "1")]
+        prefix: u8,
+        #[deku(bit_field)]
+        nibble: Nibble,
+        #[deku(bits = 4)]
+        tail: u8,
+    }
+
+    let mut packet = Packet {
+        prefix: 1,
+        nibble: Nibble(16),
+        tail: 2,
+    };
+    assert_eq!(
+        packet.to_slice(&mut []),
+        Err(DekuError::Io(ErrorKind::WriteZero))
+    );
+    let mut output = [0xee];
+    assert!(matches!(
+        packet.to_slice(&mut output),
+        Err(DekuError::InvalidParam(_))
+    ));
+    assert_eq!(output, [1]);
+
+    packet.nibble = Nibble(3);
+    requests::assert_write_requests(&packet, &[1, 1]);
+    assert_eq!(packet.to_bytes().unwrap(), [1, 0x32]);
+}
+
 /// With two bad fields in one run, the batched write reports the first one, as
 /// the individual writes do.
 #[test]

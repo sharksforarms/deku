@@ -944,6 +944,11 @@ pub(crate) fn plan_bit_runs(
             if split_before_assertion(f, run_use, run.is_empty()) {
                 break;
             }
+            // Before asserted fields could start a run, their writes happened
+            // before a later bit field's fallible conversion.
+            if run_use == RunUse::Write && j > i && f.bit_field && has_assertion(fields.fields[i]) {
+                break;
+            }
             let Some(field) = run_field(input, f) else {
                 break;
             };

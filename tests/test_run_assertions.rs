@@ -179,6 +179,22 @@ fn an_assertion_fails_before_a_short_read() {
     assert!(matches!(result, Err(DekuError::Assertion(_))), "{result:?}");
 }
 
+#[test]
+fn an_invalid_bool_precedes_a_truncated_asserted_suffix() {
+    #[derive(Debug, DekuRead)]
+    #[deku(endian = "big")]
+    #[allow(dead_code)]
+    struct Packet {
+        #[deku(bits = 2)]
+        valid: bool,
+        #[deku(bits = 14, assert_eq = "0")]
+        value: u16,
+    }
+
+    let result = Packet::from_bytes((&[0x80], 0));
+    assert!(matches!(result, Err(DekuError::Parse(_))), "{result:?}");
+}
+
 // A write reports the first field that fails, as the field writes do.
 #[test]
 fn a_write_reports_the_first_failing_field() {

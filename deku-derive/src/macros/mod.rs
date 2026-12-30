@@ -939,9 +939,16 @@ pub(crate) fn plan_bit_runs(
         // `batch_condition`.
         let mut floor = 0usize;
         let mut j = i;
+        let mut prior_read_can_fail = false;
         while j < fields.len() {
             let f = fields.fields[j];
             if split_before_assertion(f, run_use, run.is_empty()) {
+                break;
+            }
+            // A batch reads the whole run before extracting any field. Keep an
+            // asserted suffix out of a run when an earlier field can fail while
+            // extracting, so that failure still precedes a short suffix read.
+            if run_use == RunUse::Read && has_assertion(f) && prior_read_can_fail {
                 break;
             }
             // Before asserted fields could start a run, their writes happened
@@ -957,6 +964,12 @@ pub(crate) fn plan_bit_runs(
                 break;
             }
             floor += bits;
+            if run_use == RunUse::Read {
+                prior_read_can_fail |= match &field {
+                    BitRunField::BitField { .. } => true,
+                    BitRunField::Primitive { bits, ty, .. } => is_bool(ty) && *bits > 1,
+                };
+            }
             run.push(field);
             j += 1;
             if run_use == RunUse::Read && has_assertion(f) {

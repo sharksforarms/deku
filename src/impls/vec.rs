@@ -42,6 +42,47 @@ impl DekuReader<'_, ReadExact> for Vec<u8> {
     }
 }
 
+impl DekuReader<'_, ReadToEnd> for Vec<u8> {
+    fn from_reader_with_ctx<R: Read + Seek>(
+        reader: &mut Reader<R>,
+        _: ReadToEnd,
+    ) -> Result<Self, DekuError>
+    where
+        Self: Sized,
+    {
+        // Bits or a byte from an earlier read wait in the reader, which the
+        // read of each byte takes first.
+        if reader.leftover.is_some() {
+            return reader_vec_to_end(reader, None, ());
+        }
+
+        let mut bytes = Vec::new();
+        let result = reader.as_mut().read_to_end(&mut bytes);
+        reader.bits_read += bytes.len() * 8;
+        // Match try_end: EOF between complete bytes ends the collection.
+        if let Err(e) = result
+            && e.kind() != no_std_io::io::ErrorKind::UnexpectedEof
+        {
+            return Err(DekuError::Io(e.kind()));
+        }
+        Ok(bytes)
+    }
+}
+
+impl ReadAll<Vec<u8>> {
+    /// The inherent method takes precedence over the fallback trait method
+    /// only when the field's type actually resolves to the standard byte vec.
+    #[doc(hidden)]
+    #[inline]
+    pub fn read<R: Read + Seek>(
+        self,
+        reader: &mut Reader<R>,
+        _fallback: impl FnOnce(&mut Reader<R>) -> Result<Vec<u8>, DekuError>,
+    ) -> Result<Vec<u8>, DekuError> {
+        Vec::from_reader_with_ctx(reader, ReadToEnd)
+    }
+}
+
 /// Read `T`s into a vec until a given predicate returns true
 /// * `capacity` - an optional capacity to pre-allocate the vector with
 /// * `ctx` - The context required by `T`. It will be passed to every `T` when constructing.
@@ -234,17 +275,18 @@ mod tests {
     #[cfg(feature = "bits")]
     use crate::bitvec::{BitSlice, Msb0, bits};
     use rstest::rstest;
-    use std::io::Cursor;
+    use std::io::{Cursor, ErrorKind};
 
+    use crate::noseek::NoSeek;
     use crate::reader::Reader;
 
     use super::*;
 
-    struct ErrorReader;
+    struct ErrorReader(ErrorKind);
 
     impl no_std_io::io::Read for ErrorReader {
         fn read(&mut self, _buf: &mut [u8]) -> no_std_io::io::Result<usize> {
-            Err(no_std_io::io::ErrorKind::Other.into())
+            Err(self.0.into())
         }
     }
 
@@ -256,7 +298,7 @@ mod tests {
 
     #[test]
     fn read_all_propagates_errors_from_end_probe() {
-        let mut reader = Reader::new(ErrorReader);
+        let mut reader = Reader::new(ErrorReader(ErrorKind::Other));
         let limit = Limit::<u8, fn(&u8) -> bool>::end();
 
         let result = Vec::<u8>::from_reader_with_ctx(&mut reader, (limit, ()));
@@ -265,6 +307,106 @@ mod tests {
             result,
             Err(crate::DekuError::Io(no_std_io::io::ErrorKind::Other))
         );
+    }
+
+    #[test]
+    fn read_to_end_propagates_errors() {
+        let mut reader = Reader::new(ErrorReader(ErrorKind::Other));
+
+        let result = Vec::<u8>::from_reader_with_ctx(&mut reader, ReadToEnd);
+
+        assert_eq!(
+            result,
+            Err(crate::DekuError::Io(no_std_io::io::ErrorKind::Other))
+        );
+    }
+
+    #[test]
+    fn read_to_end_accepts_explicit_eof_between_bytes() {
+        for input in [&[][..], &[0xaa, 0xbb]] {
+            let stream = input.chain(ErrorReader(ErrorKind::UnexpectedEof));
+            let mut reader = Reader::new(NoSeek::new(stream));
+
+            let bytes = Vec::<u8>::from_reader_with_ctx(&mut reader, ReadToEnd).unwrap();
+
+            assert_eq!(bytes, input);
+            assert_eq!(reader.bits_read, input.len() * 8);
+            assert_eq!(
+                reader.as_mut().stream_position().unwrap(),
+                input.len() as u64
+            );
+        }
+    }
+
+    #[test]
+    fn read_to_end_keeps_bits_read_after_partial_error() {
+        let stream = [0xaa].as_slice().chain(ErrorReader(ErrorKind::Other));
+        let mut reader = Reader::new(NoSeek::new(stream));
+
+        let result = Vec::<u8>::from_reader_with_ctx(&mut reader, ReadToEnd);
+
+        assert_eq!(result, Err(DekuError::Io(ErrorKind::Other)));
+        assert_eq!(reader.bits_read, 8);
+        assert_eq!(reader.as_mut().stream_position().unwrap(), 1);
+    }
+
+    /// What a reader holds before the read to the end.
+    #[derive(Debug, Clone, Copy)]
+    enum Before {
+        Nothing,
+        /// The byte that `try_end` keeps.
+        ProbedByte,
+        /// The bits that a read of fewer bits than a byte leaves.
+        #[cfg(feature = "bits")]
+        Bits(usize),
+    }
+
+    /// The bytes, error and bits read of a read to the end after `before`.
+    fn read_to_end_after<Ctx>(
+        input: &[u8],
+        before: Before,
+        ctx: Ctx,
+    ) -> (Result<Vec<u8>, crate::DekuError>, usize)
+    where
+        Vec<u8>: for<'a> DekuReader<'a, Ctx>,
+    {
+        let mut cursor = Cursor::new(input);
+        let mut reader = Reader::new(&mut cursor);
+        match before {
+            Before::Nothing => {}
+            Before::ProbedByte => {
+                let _ = reader.try_end().unwrap();
+            }
+            #[cfg(feature = "bits")]
+            Before::Bits(bits) => {
+                let _ = reader.read_bits(bits, Order::Msb0).unwrap();
+            }
+        }
+        let result = Vec::<u8>::from_reader_with_ctx(&mut reader, ctx);
+        (result, reader.bits_read)
+    }
+
+    /// `ReadToEnd` reads what a read of each byte up to the end reads, for each
+    /// length of input up to 16 bytes and each state the reader can be in.
+    #[test]
+    fn read_to_end_reads_as_a_read_of_each_byte() {
+        let befores = [Before::Nothing, Before::ProbedByte].into_iter();
+        #[cfg(feature = "bits")]
+        let befores = befores.chain((1..8).map(Before::Bits));
+        let befores: Vec<Before> = befores.collect();
+        for length in 0..=16u8 {
+            let input: Vec<u8> = (0..length).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+            for &before in &befores {
+                // Each state but `Nothing` reads from the input first.
+                if input.is_empty() && !matches!(before, Before::Nothing) {
+                    continue;
+                }
+                let each_byte =
+                    read_to_end_after(&input, before, (Limit::<u8, fn(&u8) -> bool>::end(), ()));
+                let to_end = read_to_end_after(&input, before, ReadToEnd);
+                assert_eq!(to_end, each_byte, "{length} bytes after {before:?}");
+            }
+        }
     }
 
     #[cfg(feature = "bits")]

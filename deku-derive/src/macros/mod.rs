@@ -37,6 +37,16 @@ fn get_crate_name() -> Ident {
     Ident::new("deku", Span::call_site())
 }
 
+/// Keep per-field tracing identical for individual and batched operations.
+fn trace_field(crate_: &Ident, action: &str, ident: &str, field: &TokenStream) -> TokenStream {
+    if cfg!(feature = "logging") {
+        let field = field.to_string();
+        quote! { ::#crate_::log::trace!("{}: {}.{}", #action, #ident, #field); }
+    } else {
+        TokenStream::new()
+    }
+}
+
 /// Generate enum initialization TokenStream
 /// Cases:
 /// - No (non-temp) fields: `MyEnum {}`
@@ -608,7 +618,7 @@ pub(crate) fn bit_field_bound(f: &FieldData) -> TokenStream {
 /// True for a run whose widths are not all known here, which is emitted with a
 /// fallback to the individual reads or writes.
 #[cfg(feature = "bits")]
-pub(crate) fn needs_fallback(run: &BitRun) -> bool {
+pub(crate) fn needs_fallback(run: &[BitRunField]) -> bool {
     run.iter().any(|f| f.lit_bits().is_none())
 }
 
@@ -617,7 +627,7 @@ pub(crate) fn needs_fallback(run: &BitRun) -> bool {
 /// packed field. A run of only whole bytes keeps the individual reads, as
 /// `plan_bit_runs` decides for primitives.
 #[cfg(feature = "bits")]
-pub(crate) fn batch_condition(run: &BitRun, crate_: &Ident) -> TokenStream {
+pub(crate) fn batch_condition(run: &[BitRunField], crate_: &Ident) -> TokenStream {
     let refs: Vec<&BitRunField> = run.iter().collect();
     let total = sum_bits(&refs, crate_);
     let widths: Vec<TokenStream> = run
@@ -775,6 +785,135 @@ pub(crate) fn const_id_bits(_: &DekuData) -> Option<usize> {
     None
 }
 
+/// One field of a little-endian `Lsb0` run: its width and its type.
+#[cfg(feature = "bits")]
+pub(crate) struct LsbRunField {
+    pub(crate) bits: usize,
+    pub(crate) ty: syn::Type,
+    pub(crate) can_overflow: bool,
+}
+
+/// A little-endian `Lsb0` unsigned integer with literal or implicit width,
+/// or one bit of a `bool`.
+#[cfg(feature = "bits")]
+fn lsb_run_field(input: &DekuData, f: &FieldData) -> Option<LsbRunField> {
+    if f.any_field_set_incompatible_with_bit_run()
+        || f.bit_field
+        || f.pad_bits_before.is_some()
+        || f.pad_bits_after.is_some()
+    {
+        return None;
+    }
+    let endian = f.endian.as_ref().or(input.endian.as_ref())?;
+    let order = f.bit_order.as_ref().or(input.bit_order.as_ref())?;
+    if endian.value() != "little" || order.value() != "lsb" {
+        return None;
+    }
+    let syn::Type::Path(p) = &f.ty else {
+        return None;
+    };
+    if p.qself.is_some() {
+        return None;
+    }
+    let name = p.path.get_ident()?.to_string();
+    let width = match name.as_str() {
+        "bool" => 1,
+        name => unsigned_width(name)?,
+    };
+    let bits = match f.bits.as_ref() {
+        Some(crate::Num::LitInt(lit)) => lit.base10_parse::<usize>().ok()?,
+        Some(crate::Num::TokenStream(_)) => return None,
+        None if name == "bool" => return None,
+        None => width,
+    };
+    (1..=width).contains(&bits).then(|| LsbRunField {
+        bits,
+        ty: f.ty.clone(),
+        can_overflow: bits < width,
+    })
+}
+
+/// What a run serves.
+#[cfg(feature = "bits")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunUse {
+    /// The assertion runs after the read, so the asserted field must be last.
+    Read,
+    /// The assertion runs before the write, so the asserted field must be first.
+    Write,
+}
+
+fn has_assertion(f: &FieldData) -> bool {
+    f.assert.is_some() || f.assert_eq.is_some()
+}
+
+/// Keep earlier writes (including leading padding) before the assertion,
+/// and trailing read padding after it, even when one of those operations fails.
+#[cfg(feature = "bits")]
+fn split_before_assertion(f: &FieldData, run_use: RunUse, first: bool) -> bool {
+    has_assertion(f)
+        && match run_use {
+            RunUse::Read => f.pad_bits_after.is_some(),
+            RunUse::Write => !first || f.pad_bits_before.is_some(),
+        }
+}
+
+/// Groups adjacent fields that a little-endian `Lsb0` run can serve, keyed
+/// by the index the run starts at. A run holds whole bytes, at most 64 bits,
+/// so that one read of a little-endian integer serves it; a run of more
+/// fields that ends inside a byte gives up fields from its end until it
+/// does not.
+#[cfg(feature = "bits")]
+pub(crate) fn plan_lsb_runs(
+    input: &DekuData,
+    fields: &Fields<&FieldData>,
+    use_id: bool,
+    run_use: RunUse,
+) -> std::collections::HashMap<usize, Vec<LsbRunField>> {
+    let mut runs = std::collections::HashMap::new();
+    let mut i = 0;
+    while i < fields.len() {
+        if i == 0 && use_id {
+            i = 1;
+            continue;
+        }
+        let mut run = Vec::new();
+        let mut total = 0;
+        for &f in &fields.fields[i..] {
+            if split_before_assertion(f, run_use, run.is_empty()) {
+                break;
+            }
+            // A plain integer uses write_bytes, whose handling of pending
+            // bits differs from an explicit full-width Lsb0 bit write.
+            if run_use == RunUse::Write && total % 8 != 0 && f.bits.is_none() {
+                break;
+            }
+            let Some(field) = lsb_run_field(input, f) else {
+                break;
+            };
+            if total + field.bits > u64::BITS as usize {
+                break;
+            }
+            total += field.bits;
+            run.push(field);
+            if run_use == RunUse::Read && has_assertion(f) {
+                break;
+            }
+        }
+        while total % 8 != 0 {
+            total -= run.pop().map_or(0, |field| field.bits);
+        }
+        if run.len() >= 2 {
+            let len = run.len();
+            runs.insert(i, run);
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
 /// Groups adjacent run-eligible fields, keyed by the index the run starts at.
 ///
 /// A run is capped at 64 bits, the width the reader returns, and must hold at
@@ -784,6 +923,7 @@ pub(crate) fn plan_bit_runs(
     input: &DekuData,
     fields: &Fields<&FieldData>,
     use_id: bool,
+    run_use: RunUse,
 ) -> std::collections::HashMap<usize, BitRun> {
     let mut runs = std::collections::HashMap::new();
     let mut i = 0;
@@ -799,8 +939,24 @@ pub(crate) fn plan_bit_runs(
         // `batch_condition`.
         let mut floor = 0usize;
         let mut j = i;
+        let mut prior_read_can_fail = false;
         while j < fields.len() {
-            let Some(field) = run_field(input, fields.fields[j]) else {
+            let f = fields.fields[j];
+            if split_before_assertion(f, run_use, run.is_empty()) {
+                break;
+            }
+            // A batch reads the whole run before extracting any field. Keep an
+            // asserted suffix out of a run when an earlier field can fail while
+            // extracting, so that failure still precedes a short suffix read.
+            if run_use == RunUse::Read && has_assertion(f) && prior_read_can_fail {
+                break;
+            }
+            // Before asserted fields could start a run, their writes happened
+            // before a later bit field's fallible conversion.
+            if run_use == RunUse::Write && j > i && f.bit_field && has_assertion(fields.fields[i]) {
+                break;
+            }
+            let Some(field) = run_field(input, f) else {
                 break;
             };
             let bits = field.lit_span().unwrap_or(1);
@@ -808,8 +964,30 @@ pub(crate) fn plan_bit_runs(
                 break;
             }
             floor += bits;
+            if run_use == RunUse::Read {
+                prior_read_can_fail |= match &field {
+                    BitRunField::BitField { .. } => true,
+                    BitRunField::Primitive { bits, ty, .. } => is_bool(ty) && *bits > 1,
+                };
+            }
             run.push(field);
             j += 1;
+            if run_use == RunUse::Read && has_assertion(f) {
+                break;
+            }
+        }
+        // An asserted first field can make a run hit its 64-bit cap one field
+        // sooner than the suffix run that existed before assertions could join.
+        // Leave that field outside so planning the next iteration forms the
+        // complete suffix batch.
+        let next_hits_cap = fields
+            .fields
+            .get(j)
+            .and_then(|next| run_field(input, next))
+            .is_some_and(|next| floor + next.lit_span().unwrap_or(1) > u64::BITS as usize);
+        if run_use == RunUse::Write && has_assertion(fields.fields[i]) && next_hits_cap {
+            i += 1;
+            continue;
         }
         // Only pack a run if at least one field needs bit-level handling.
         // The compiler checks trait-defined widths later in `batch_condition`.
@@ -828,6 +1006,8 @@ pub(crate) fn plan_bit_runs(
 pub(crate) enum ReadRun {
     #[cfg(feature = "bits")]
     Bits(BitRun),
+    #[cfg(feature = "bits")]
+    LsbBits(Vec<LsbRunField>),
     Bytes(ByteRun),
 }
 
@@ -864,9 +1044,9 @@ fn byte_run_field<'a>(
     input: &'a DekuData,
     f: &'a FieldData,
 ) -> Option<(usize, Option<&'a syn::LitStr>)> {
-    // As with byte arrays, only `endian`, `bit_order` and `update` are allowed.
+    // Only `endian`, `bit_order`, `update` and assertions are allowed.
     // Explicit `bits` or `bytes` widths require the field's own reader.
-    if f.any_field_set_incompatible_with_byte_array() {
+    if f.any_field_set_incompatible_with_byte_run() {
         return None;
     }
     // An unaligned Lsb0 read reverses the buffer. Reversing the entire
@@ -896,17 +1076,28 @@ pub(crate) fn plan_read_runs(
 ) -> std::collections::HashMap<usize, ReadRun> {
     let mut runs = std::collections::HashMap::new();
     #[cfg(feature = "bits")]
-    for (start, run) in plan_bit_runs(input, fields, use_id) {
+    for (start, run) in plan_bit_runs(input, fields, use_id, RunUse::Read) {
         runs.insert(start, ReadRun::Bits(run));
+    }
+    #[cfg(feature = "bits")]
+    for (start, run) in plan_lsb_runs(input, fields, use_id, RunUse::Read) {
+        runs.insert(start, ReadRun::LsbBits(run));
     }
 
     // Skip the enum id storage field when its value has already been read.
     let mut i = usize::from(use_id);
     while i < fields.len() {
         #[cfg(feature = "bits")]
-        if let Some(ReadRun::Bits(run)) = runs.get(&i) {
-            i += run.len();
-            continue;
+        match runs.get(&i) {
+            Some(ReadRun::Bits(run)) => {
+                i += run.len();
+                continue;
+            }
+            Some(ReadRun::LsbBits(run)) => {
+                i += run.len();
+                continue;
+            }
+            Some(ReadRun::Bytes(_)) | None => {}
         }
         let Some((first, endian)) = byte_run_field(input, fields.fields[i]) else {
             i += 1;
@@ -916,7 +1107,7 @@ pub(crate) fn plan_read_runs(
         let mut total = first;
         let mut widths = vec![first];
         let mut j = i + 1;
-        while j < fields.len() && !runs.contains_key(&j) {
+        while j < fields.len() && !runs.contains_key(&j) && !has_assertion(fields.fields[j - 1]) {
             let Some((bytes, field_endian)) = byte_run_field(input, fields.fields[j]) else {
                 break;
             };
@@ -984,7 +1175,7 @@ mod tests {
             .take_struct()
             .expect("test input should be a struct");
 
-        sorted(plan_bit_runs(&data, &fields, use_id))
+        sorted(plan_bit_runs(&data, &fields, use_id, RunUse::Read))
     }
 
     /// The `whole_width` flag of every field of every run, keyed by start index.
@@ -999,7 +1190,7 @@ mod tests {
             .take_struct()
             .expect("test input should be a struct");
 
-        let mut runs: Vec<_> = plan_bit_runs(&data, &fields, false)
+        let mut runs: Vec<_> = plan_bit_runs(&data, &fields, false, RunUse::Read)
             .into_iter()
             .map(|(start, run)| {
                 (
@@ -1022,7 +1213,7 @@ mod tests {
             .expect("test input should be an enum");
         let fields = variants[variant].fields.as_ref();
 
-        sorted(plan_bit_runs(&data, &fields, use_id))
+        sorted(plan_bit_runs(&data, &fields, use_id, RunUse::Read))
     }
 
     /// A struct of big-endian `u8` fields, one per `bits` width given.
@@ -1177,7 +1368,7 @@ mod tests {
         }"#;
         let data = DekuData::from_input(src.parse().unwrap()).unwrap();
         let fields = data.data.as_ref().take_struct().unwrap();
-        let runs = plan_bit_runs(&data, &fields, false);
+        let runs = plan_bit_runs(&data, &fields, false, RunUse::Read);
         let run = runs.get(&0).expect("both fields should batch");
         assert_eq!(
             run.iter()
@@ -1254,7 +1445,7 @@ mod tests {
         }"#;
         let data = DekuData::from_input(src.parse().unwrap()).expect("input should parse");
         let fields = data.data.as_ref().take_struct().expect("a struct");
-        let runs = plan_bit_runs(&data, &fields, false);
+        let runs = plan_bit_runs(&data, &fields, false, RunUse::Read);
         let spans: Vec<Option<usize>> = runs[&0].iter().map(BitRunField::lit_span).collect();
         assert_eq!(spans, vec![Some(8), Some(6), Some(2)]);
     }
@@ -1295,6 +1486,22 @@ mod tests {
         assert_eq!(plan(src), vec![]);
     }
 
+    #[test]
+    fn an_asserted_field_ends_a_read_run_and_starts_a_write_run() {
+        let src = r#"#[deku(endian = "big")] struct Test {
+            #[deku(bits = 4)] a: u8,
+            #[deku(bits = 4, assert = "*b < 9")] b: u8,
+            #[deku(bits = 4)] c: u8,
+            #[deku(bits = 4)] d: u8,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![4, 4]), (2, vec![4, 4])]);
+
+        let data = DekuData::from_input(src.parse().unwrap()).unwrap();
+        let fields = data.data.as_ref().take_struct().unwrap();
+        let runs = sorted(plan_bit_runs(&data, &fields, false, RunUse::Write));
+        assert_eq!(runs, vec![(1, vec![4, 4, 4])]);
+    }
+
     /// Every attribute that must keep a field out of a run. Two fields that would
     /// otherwise batch, with the attribute on the first.
     #[rstest]
@@ -1304,8 +1511,7 @@ mod tests {
     #[case::pad_bits_after_of_run_time("pad_bits_after = \"n\"")]
     #[case::pad_bytes_after("pad_bytes_after = \"1\"")]
     #[case::cond("cond = \"true\"")]
-    #[case::assert("assert = \"true\"")]
-    #[case::assert_eq("assert_eq = \"0\"")]
+    #[case::assert_of_an_offset("assert = \"deku::bit_offset == 0\"")]
     #[case::map("map = \"|v: u8| -> Result<_, DekuError> { Ok(v) }\"")]
     #[case::reader("reader = \"read_it()\"")]
     #[case::writer("writer = \"write_it()\"")]
@@ -1674,7 +1880,7 @@ mod tests {
             .take_struct()
             .expect("test input should be a struct");
 
-        let mut runs: Vec<_> = plan_bit_runs(&data, &fields, false)
+        let mut runs: Vec<_> = plan_bit_runs(&data, &fields, false, RunUse::Read)
             .into_iter()
             .map(|(start, run)| (start, run.iter().map(|f| f.lit_bits()).collect()))
             .collect();
@@ -1714,7 +1920,7 @@ mod tests {
         r#"#[deku(endian = "big", bit_order = "lsb")] struct Test { #[deku(bits = 4)] a: u8, #[deku(bit_field)] f: Flag }"#
     )]
     #[case::other_attribute(
-        r#"#[deku(endian = "big")] struct Test { #[deku(bits = 4)] a: u8, #[deku(bit_field, assert = "true")] f: Flag }"#
+        r#"#[deku(endian = "big")] struct Test { #[deku(bits = 4)] a: u8, #[deku(bit_field, seek_from_current = "0")] f: Flag }"#
     )]
     fn a_bit_field_follows_the_rules_of_any_run_field(#[case] src: &str) {
         assert_eq!(plan_bit_fields(src), vec![]);
@@ -1816,7 +2022,7 @@ mod byte_run_tests {
             match run {
                 ReadRun::Bytes(run) => runs.push((start, run.widths)),
                 #[cfg(feature = "bits")]
-                ReadRun::Bits(_) => {}
+                ReadRun::Bits(_) | ReadRun::LsbBits(_) => {}
             }
         }
         runs.sort();
@@ -1837,8 +2043,7 @@ mod byte_run_tests {
     }
 
     #[rstest]
-    #[case::assert("assert = \"true\"")]
-    #[case::assert_eq("assert_eq = \"0\"")]
+    #[case::assert_of_an_offset("assert = \"deku::byte_offset == 0\"")]
     #[case::reader("reader = \"read_it()\"")]
     #[case::writer("writer = \"write_it()\"")]
     #[case::map("map = \"|v: u16| -> Result<_, DekuError> { Ok(v) }\"")]
@@ -1895,11 +2100,21 @@ mod byte_run_tests {
             b: u16,
             c: Other,
             d: u16,
-            #[deku(assert_eq = "0")] e: u16,
+            #[deku(seek_from_current = "0")] e: u16,
             f: u16,
             g: u16,
         }"#;
         assert_eq!(plan(src), vec![(0, vec![2, 2]), (5, vec![2, 2])]);
+    }
+
+    #[test]
+    fn an_asserted_field_ends_the_run() {
+        let src = r#"#[deku(endian = "big")] struct Test {
+            a: u16,
+            #[deku(assert = "*b < 10")] b: u16,
+            c: u16,
+        }"#;
+        assert_eq!(plan(src), vec![(0, vec![2, 2])]);
     }
 
     #[test]

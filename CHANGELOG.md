@@ -29,6 +29,20 @@
   IDs declared with a literal `bits` value.
 - The `Msb0` integer writer uses `to_be_bytes` to write all complete bytes
   together. `Writer::finalize` skips padding when no bits are pending.
+- A run of adjacent little-endian `Lsb0` bit fields of whole bytes is read
+  as one little-endian integer where no bits are left over. A 32-bit word of
+  seven fields reads about 3000 times faster than through its fields, and is
+  written as one integer where no bits wait to be written
+- `Writer::is_aligned`, whether the next write starts on a byte boundary
+- A field with `assert` or `assert_eq` can end a read run or start a write
+  run. This keeps assertions in field order, so an earlier I/O error takes
+  precedence over a later assertion. Assertions that use the reader, writer
+  or current offset still require individual field handling.
+- A bit run of whole bytes on a writer at a byte boundary is written with one
+  call, and `to_slice` writes through `writer::SliceWriter`, whose fixed-size
+  writes copy with a load and a store
+- A `read_all` field of `Vec<u8>` is read in one call to `read_to_end` where
+  no bits are left over, in place of one read per byte
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

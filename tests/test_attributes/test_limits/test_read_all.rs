@@ -77,3 +77,49 @@ fn test_485_read_all_at_end() {
         }
     );
 }
+
+#[cfg(feature = "bits")]
+#[test]
+fn test_read_all_preserves_element_bits() {
+    #[derive(Debug, DekuRead, PartialEq)]
+    struct Nibbles {
+        #[deku(read_all, bits = 4)]
+        values: Vec<u8>,
+    }
+
+    assert_eq!(
+        Nibbles::try_from([0x12, 0x34].as_slice()).unwrap(),
+        Nibbles {
+            values: vec![1, 2, 3, 4],
+        }
+    );
+}
+
+#[cfg(feature = "bits")]
+#[test]
+fn read_all_preserves_element_context() {
+    #[derive(DekuRead)]
+    struct Nibbles {
+        #[deku(read_all, ctx = "deku::ctx::BitSize(4)")]
+        values: Vec<u8>,
+    }
+
+    let (_, nibbles) = Nibbles::from_bytes((&[0xab], 0)).unwrap();
+    assert_eq!(nibbles.values, [10, 11]);
+}
+
+#[test]
+fn read_all_uses_the_map_input_type() {
+    #[derive(DekuRead)]
+    struct LowBytes {
+        #[deku(
+            read_all,
+            map = "|words: Vec<u16>| -> Result<_, DekuError> { Ok(words.into_iter().map(|word| word as u8).collect()) }"
+        )]
+        values: Vec<u8>,
+    }
+
+    let data = [0x1234u16.to_ne_bytes(), 0x5678u16.to_ne_bytes()].concat();
+    let (_, low) = LowBytes::from_bytes((&data, 0)).unwrap();
+    assert_eq!(low.values, [0x34, 0x78]);
+}

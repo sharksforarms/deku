@@ -462,6 +462,42 @@ impl DekuBitField for Nibble {
     }
 }
 
+#[test]
+fn an_asserted_field_writes_before_a_fallible_bit_field() {
+    use deku::no_std_io::ErrorKind;
+
+    #[derive(DekuWrite)]
+    #[deku(endian = "big")]
+    struct Packet {
+        #[deku(assert_eq = "1")]
+        prefix: u8,
+        #[deku(bit_field)]
+        nibble: Nibble,
+        #[deku(bits = 4)]
+        tail: u8,
+    }
+
+    let mut packet = Packet {
+        prefix: 1,
+        nibble: Nibble(16),
+        tail: 2,
+    };
+    assert_eq!(
+        packet.to_slice(&mut []),
+        Err(DekuError::Io(ErrorKind::WriteZero))
+    );
+    let mut output = [0xee];
+    assert!(matches!(
+        packet.to_slice(&mut output),
+        Err(DekuError::InvalidParam(_))
+    ));
+    assert_eq!(output, [1]);
+
+    packet.nibble = Nibble(3);
+    requests::assert_write_requests(&packet, &[1, 1]);
+    assert_eq!(packet.to_bytes().unwrap(), [1, 0x32]);
+}
+
 /// With two bad fields in one run, the batched write reports the first one, as
 /// the individual writes do.
 #[test]
@@ -694,4 +730,25 @@ fn a_to_bit_run_past_its_width_is_caught_in_debug() {
         loose: Loose(0x1F),
     }
     .to_bytes();
+}
+
+#[test]
+fn an_assertion_can_reference_both_fields_in_a_bit_field_run() {
+    #[derive(Debug, DekuRead)]
+    #[deku(endian = "big")]
+    struct Checked {
+        #[deku(bit_field)]
+        flag: Flag,
+        #[deku(bits = 7, assert = "*flag == Flag::On && *value < 100")]
+        value: u8,
+    }
+
+    let (_, checked) = Checked::from_bytes((&[0x81], 0)).unwrap();
+    assert_eq!((checked.flag, checked.value), (Flag::On, 1));
+    for byte in [0x01, 0xff] {
+        assert!(matches!(
+            Checked::from_bytes((&[byte], 0)),
+            Err(DekuError::Assertion(_))
+        ));
+    }
 }

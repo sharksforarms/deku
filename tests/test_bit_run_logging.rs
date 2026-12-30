@@ -36,12 +36,24 @@ struct Batched {
     b: u8,
 }
 
+#[derive(Debug, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little", bit_order = "lsb")]
+struct Lsb {
+    #[deku(bits = 12)]
+    a: u16,
+    #[deku(bits = 4)]
+    b: u8,
+}
+
 #[test]
 fn a_run_traces_every_field_it_serves() {
     log::set_logger(&Capture).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
 
     let (_, v) = Batched::from_bytes((&[0xAB, 0xCD], 0)).unwrap();
+    v.to_bytes().unwrap();
+
+    let (_, v) = Lsb::from_bytes((&[0xAB, 0xCD], 0)).unwrap();
     v.to_bytes().unwrap();
 
     assert_eq!(
@@ -51,6 +63,10 @@ fn a_run_traces_every_field_it_serves() {
             "Reading: Batched.b",
             "Writing: Batched.a",
             "Writing: Batched.b",
+            "Reading: Lsb.a",
+            "Reading: Lsb.b",
+            "Writing: Lsb.a",
+            "Writing: Lsb.b",
         ]
     );
 }

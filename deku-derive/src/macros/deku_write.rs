@@ -466,11 +466,28 @@ fn emit_field_writes(
     let mut is_id_pat = is_id_pat;
 
     #[cfg(feature = "bits")]
-    let runs = super::plan_bit_runs(input, fields, is_id_pat);
+    let runs = super::plan_bit_runs(input, fields, is_id_pat, super::RunUse::Write);
+    #[cfg(feature = "bits")]
+    let lsb_runs = super::plan_lsb_runs(input, fields, is_id_pat, super::RunUse::Write);
 
     let mut writes = Vec::with_capacity(fields.len());
     let mut i = 0;
     while i < fields.len() {
+        #[cfg(feature = "bits")]
+        if let Some(run) = lsb_runs.get(&i) {
+            writes.push(emit_lsb_run_write(
+                input,
+                fields,
+                i,
+                run,
+                &object_prefix,
+                ident,
+            )?);
+            i += run.len();
+            is_id_pat = false;
+            continue;
+        }
+
         #[cfg(feature = "bits")]
         if let Some(run) = runs.get(&i) {
             writes.push(emit_bit_run_write(
@@ -503,6 +520,105 @@ fn emit_field_writes(
     Ok(writes)
 }
 
+/// The `assert` and the `assert_eq` of the field `f` at `i`, as its write
+/// checks them before it writes.
+fn write_assertions(
+    f: &FieldData,
+    i: usize,
+    object_prefix: &Option<TokenStream>,
+    ident: &str,
+) -> (Option<TokenStream>, Option<TokenStream>) {
+    let field_ident = f.get_ident(i, object_prefix.is_none());
+    let field_ident_str = field_ident.to_string();
+    let field_assert = f.assert.as_ref().map(|v| {
+        let return_error = assertion_failed(v, ident, &field_ident_str, None);
+        quote! {
+            if (!(#v)) {
+                #return_error
+            } else {
+                // do nothing
+            }
+        }
+    });
+    // A temp field without a `temp_value` has no value on write to compare
+    let has_value = !f.temp || f.temp_value.is_some();
+    let field_assert_eq = f.assert_eq.as_ref().filter(|_| has_value).map(|v| {
+        let return_error = assertion_failed(v, ident, &field_ident_str, Some(&field_ident));
+        quote! {
+            if (!(*(#field_ident) == (#v))) {
+                #return_error
+            } else {
+                // do nothing
+            }
+        }
+    });
+    (field_assert, field_assert_eq)
+}
+
+/// A little-endian `Lsb0` run of whole bytes: where no bits wait to be
+/// written, each field's bits into one integer, the first field lowest,
+/// written as little-endian bytes in one call. Otherwise the fields' own
+/// writes.
+#[cfg(feature = "bits")]
+fn emit_lsb_run_write(
+    input: &DekuData,
+    fields: &Fields<&FieldData>,
+    start: usize,
+    run: &[super::LsbRunField],
+    object_prefix: &Option<TokenStream>,
+    ident: &TokenStream,
+) -> Result<TokenStream, syn::Error> {
+    let crate_ = super::get_crate_name();
+    let total: usize = run.iter().map(|field| field.bits).sum();
+    let bytes = total / 8;
+    let ident_str = ident.to_string();
+    let mut fits = TokenStream::new();
+    let mut checks = TokenStream::new();
+    let mut terms = Vec::with_capacity(run.len());
+    let mut fallback = TokenStream::new();
+    let mut shift = 0usize;
+    for (offset, field) in run.iter().enumerate() {
+        let f = fields.fields[start + offset];
+        let field_ident = f.get_ident(start + offset, object_prefix.is_none());
+        let value = quote! { (*(#object_prefix #field_ident) as u64) };
+        let bits = field.bits;
+        // An invalid field must fail only after the preceding fields have
+        // written. Select the per-field path before any traces or assertions.
+        if field.can_overflow {
+            let mask = super::low_mask(bits);
+            fits.extend(quote! { && #value <= #mask });
+        }
+        checks.extend(super::trace_field(
+            &crate_,
+            "Writing",
+            &ident_str,
+            &field_ident,
+        ));
+        let (assert, assert_eq) = write_assertions(f, start + offset, object_prefix, &ident_str);
+        checks.extend(assert);
+        checks.extend(assert_eq);
+        terms.push(quote! { (#value << #shift) });
+        fallback.extend(emit_field_write(
+            input,
+            start + offset,
+            f,
+            object_prefix,
+            ident,
+            &mut false,
+        )?);
+        shift += bits;
+    }
+    Ok(quote! {
+        if __deku_writer.is_aligned() #fits {
+            #checks
+            let __deku_lsb_run: u64 = #(#terms)|*;
+            __deku_writer.write_lsb_run(&__deku_lsb_run.to_le_bytes()[..#bytes])?;
+        } else {
+            #fallback
+        }
+    })
+}
+
 /// Composes a run of adjacent fields into one integer and writes it once, the
 /// mirror of the read side. Each field keeps its own "does the value fit" check,
 /// which is the only per-field work the individual writes did.
@@ -511,7 +627,7 @@ fn emit_bit_run_write(
     input: &DekuData,
     fields: &Fields<&FieldData>,
     start: usize,
-    run: &super::BitRun,
+    run: &[super::BitRunField],
     object_prefix: &Option<TokenStream>,
     ident: &TokenStream,
 ) -> Result<TokenStream, syn::Error> {
@@ -524,6 +640,10 @@ fn emit_bit_run_write(
 
     let mut traces = TokenStream::new();
     let mut checks = TokenStream::new();
+    // Allowing an assertion to start a run can defer a write that used
+    // to happen before a later field's width error.
+    let starts_with_assertion = super::has_assertion(fields.fields[start]);
+    let mut fits: Vec<TokenStream> = Vec::new();
     let mut terms = Vec::with_capacity(run.len());
     let mut widths = Vec::with_capacity(run.len());
     for (offset, field) in run.iter().enumerate() {
@@ -533,12 +653,16 @@ fn emit_bit_run_write(
         let shift = super::shift_of(&refs, offset, &crate_);
         let mask = field.mask(&crate_);
 
-        if cfg!(feature = "logging") {
-            let field_ident_str = field_ident.to_string();
-            traces.extend(
-                quote! { ::#crate_::log::trace!("Writing: {}.{}", #ident_str, #field_ident_str); },
-            );
-        }
+        traces.extend(super::trace_field(
+            &crate_,
+            "Writing",
+            &ident_str,
+            &field_ident,
+        ));
+
+        let (assert, assert_eq) = write_assertions(f, start + offset, object_prefix, &ident_str);
+        checks.extend(assert);
+        checks.extend(assert_eq);
 
         let value = match field {
             BitRunField::Primitive {
@@ -551,10 +675,14 @@ fn emit_bit_run_write(
                 // Every field keeps the rejection its own write performed.
                 // Where it fills its type this folds away at compile time.
                 if *can_overflow {
-                    let ordered = *ordered;
-                    checks.extend(quote! {
-                        ::#crate_::writer::check_bit_size::<#ordered>(#value, #bits)?;
-                    });
+                    if starts_with_assertion {
+                        let mask = super::low_mask(*bits);
+                        fits.push(quote! { #value <= #mask });
+                    } else {
+                        checks.extend(quote! {
+                            ::#crate_::writer::check_bit_size::<#ordered>(#value, #bits)?;
+                        });
+                    }
                 }
                 value
             }
@@ -590,10 +718,25 @@ fn emit_bit_run_write(
         }
     }
 
+    // A run of whole bytes on a writer at a byte boundary is plain bytes,
+    // which one write serves. The bit writer takes them one byte at a time.
+    let aligned_write = match run.iter().map(BitRunField::lit_span).sum::<Option<usize>>() {
+        Some(total) if total % 8 == 0 => {
+            let bytes = total / 8;
+            let skip = 8 - bytes;
+            quote! {
+                if __deku_writer.is_aligned() {
+                    __deku_writer.write_run_bytes(&__deku_bit_run.to_be_bytes()[#skip..])?;
+                } else
+            }
+        }
+        _ => quote! {},
+    };
     let batched = quote! {
         #traces
         #checks
         let __deku_bit_run: u64 = #(#terms)|*;
+        #aligned_write
         // A partial `Lsb0` leftover cannot be spliced onto in one go: the general
         // path reorders across a multi-byte write, so fall back per field.
         if __deku_writer.can_write_bits_uint_msb0() {
@@ -603,25 +746,52 @@ fn emit_bit_run_write(
         }
     };
 
-    if !needs_fallback(run) {
+    if !needs_fallback(run) && fits.is_empty() {
         return Ok(batched);
     }
 
     // The field writes the run replaces, for when it turns out not to fit.
     let mut fallback = TokenStream::new();
-    for offset in 0..run.len() {
+    let suffix_forms_run = run[1..].len() >= 2 && run[1..].iter().any(|field| !field.whole_width());
+    if starts_with_assertion && suffix_forms_run {
+        // Keep the asserted field's write before any suffix failure, and let
+        // the suffix retain its own batch and width checks.
         fallback.extend(emit_field_write(
             input,
-            start + offset,
-            fields.fields[start + offset],
+            start,
+            fields.fields[start],
             object_prefix,
             ident,
             &mut false,
         )?);
+        fallback.extend(emit_bit_run_write(
+            input,
+            fields,
+            start + 1,
+            &run[1..],
+            object_prefix,
+            ident,
+        )?);
+    } else {
+        for offset in 0..run.len() {
+            fallback.extend(emit_field_write(
+                input,
+                start + offset,
+                fields.fields[start + offset],
+                object_prefix,
+                ident,
+                &mut false,
+            )?);
+        }
     }
     let batch = batch_condition(run, &crate_);
+    let fits = if fits.is_empty() {
+        quote! { true }
+    } else {
+        quote! { #(#fits)&&* }
+    };
     Ok(quote! {
-        if const { #batch } {
+        if const { #batch } && #fits {
             #batched
         } else {
             #fallback
@@ -858,39 +1028,10 @@ fn emit_field_write(
     let ident = &ident.to_string();
     let field_writer = &f.writer;
     let field_ident = f.get_ident(i, object_prefix.is_none());
-    let field_ident_str = field_ident.to_string();
 
-    let field_assert = f.assert.as_ref().map(|v| {
-        let return_error = assertion_failed(v, ident, &field_ident_str, None);
-        quote! {
-            if (!(#v)) {
-                #return_error
-            } else {
-                // do nothing
-            }
-        }
-    });
+    let (field_assert, field_assert_eq) = write_assertions(f, i, object_prefix, ident);
 
-    // A temp field without a `temp_value` has no value on write to compare
-    let has_value = !f.temp || f.temp_value.is_some();
-    let field_assert_eq = f.assert_eq.as_ref().filter(|_| has_value).map(|v| {
-        let return_error = assertion_failed(v, ident, &field_ident_str, Some(&field_ident));
-        quote! {
-            if (!(*(#field_ident) == (#v))) {
-                #return_error
-            } else {
-                // do nothing
-            }
-        }
-    });
-
-    let trace_field_log = if cfg!(feature = "logging") {
-        quote! {
-            ::#crate_::log::trace!("Writing: {}.{}", #ident, #field_ident_str);
-        }
-    } else {
-        quote! {}
-    };
+    let trace_field_log = super::trace_field(&crate_, "Writing", ident, &field_ident);
 
     let field_write_func = if field_writer.is_some() {
         quote! { #field_writer }

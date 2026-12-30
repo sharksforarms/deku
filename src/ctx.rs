@@ -216,3 +216,38 @@ impl BitSize {
 
 /// Amount of bytes to read_exact
 pub struct ReadExact(pub usize);
+
+/// Read the bytes up to the end of the reader
+pub struct ReadToEnd;
+
+/// Selects the byte-vector fast path using the field's resolved type.
+#[doc(hidden)]
+pub struct ReadAll<T>(PhantomData<T>);
+
+impl<T> ReadAll<T> {
+    #[doc(hidden)]
+    pub const fn for_type() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Keeps the ordinary derive-generated context for other field types.
+#[doc(hidden)]
+pub trait ReadAllFallback<T> {
+    fn read<R: crate::no_std_io::Read + crate::no_std_io::Seek>(
+        self,
+        reader: &mut crate::reader::Reader<R>,
+        fallback: impl FnOnce(&mut crate::reader::Reader<R>) -> Result<T, crate::DekuError>,
+    ) -> Result<T, crate::DekuError>;
+}
+
+impl<T> ReadAllFallback<T> for ReadAll<T> {
+    #[inline]
+    fn read<R: crate::no_std_io::Read + crate::no_std_io::Seek>(
+        self,
+        reader: &mut crate::reader::Reader<R>,
+        fallback: impl FnOnce(&mut crate::reader::Reader<R>) -> Result<T, crate::DekuError>,
+    ) -> Result<T, crate::DekuError> {
+        fallback(reader)
+    }
+}

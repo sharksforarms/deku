@@ -339,6 +339,72 @@ fn earlier_msb0_writes_precede_later_width_errors() {
 }
 
 #[test]
+fn a_failed_asserted_msb0_batch_keeps_its_suffix_validation() {
+    #[derive(Debug, DekuWrite)]
+    #[deku(endian = "big")]
+    struct Packet {
+        #[deku(assert_eq = "1")]
+        prefix: u8,
+        middle: u8,
+        #[deku(bits = 4)]
+        too_wide: u8,
+    }
+
+    let mut output = [0];
+    let result = Packet {
+        prefix: 1,
+        middle: 2,
+        too_wide: 16,
+    }
+    .to_slice(&mut output);
+
+    assert!(
+        matches!(result, Err(DekuError::InvalidParam(_))),
+        "{result:?}"
+    );
+    assert_eq!(output, [1]);
+}
+
+#[test]
+fn an_asserted_prefix_does_not_shorten_a_capped_suffix_batch() {
+    #[derive(Debug, DekuWrite)]
+    #[deku(endian = "big")]
+    struct Packet {
+        #[deku(assert_eq = "1")]
+        prefix: u8,
+        a: u8,
+        b: u8,
+        c: u8,
+        d: u8,
+        e: u8,
+        f: u8,
+        g: u8,
+        #[deku(bits = 4)]
+        too_wide: u8,
+    }
+
+    let mut output = [0];
+    let result = Packet {
+        prefix: 1,
+        a: 0,
+        b: 0,
+        c: 0,
+        d: 0,
+        e: 0,
+        f: 0,
+        g: 0,
+        too_wide: 16,
+    }
+    .to_slice(&mut output);
+
+    assert!(
+        matches!(result, Err(DekuError::InvalidParam(_))),
+        "{result:?}"
+    );
+    assert_eq!(output, [1]);
+}
+
+#[test]
 fn leading_padding_is_written_before_the_assertion() {
     #[derive(DekuWrite)]
     #[deku(endian = "big")]

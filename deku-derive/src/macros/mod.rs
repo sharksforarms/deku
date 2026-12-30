@@ -618,7 +618,7 @@ pub(crate) fn bit_field_bound(f: &FieldData) -> TokenStream {
 /// True for a run whose widths are not all known here, which is emitted with a
 /// fallback to the individual reads or writes.
 #[cfg(feature = "bits")]
-pub(crate) fn needs_fallback(run: &BitRun) -> bool {
+pub(crate) fn needs_fallback(run: &[BitRunField]) -> bool {
     run.iter().any(|f| f.lit_bits().is_none())
 }
 
@@ -627,7 +627,7 @@ pub(crate) fn needs_fallback(run: &BitRun) -> bool {
 /// packed field. A run of only whole bytes keeps the individual reads, as
 /// `plan_bit_runs` decides for primitives.
 #[cfg(feature = "bits")]
-pub(crate) fn batch_condition(run: &BitRun, crate_: &Ident) -> TokenStream {
+pub(crate) fn batch_condition(run: &[BitRunField], crate_: &Ident) -> TokenStream {
     let refs: Vec<&BitRunField> = run.iter().collect();
     let total = sum_bits(&refs, crate_);
     let widths: Vec<TokenStream> = run
@@ -975,6 +975,19 @@ pub(crate) fn plan_bit_runs(
             if run_use == RunUse::Read && has_assertion(f) {
                 break;
             }
+        }
+        // An asserted first field can make a run hit its 64-bit cap one field
+        // sooner than the suffix run that existed before assertions could join.
+        // Leave that field outside so planning the next iteration forms the
+        // complete suffix batch.
+        let next_hits_cap = fields
+            .fields
+            .get(j)
+            .and_then(|next| run_field(input, next))
+            .is_some_and(|next| floor + next.lit_span().unwrap_or(1) > u64::BITS as usize);
+        if run_use == RunUse::Write && has_assertion(fields.fields[i]) && next_hits_cap {
+            i += 1;
+            continue;
         }
         // Only pack a run if at least one field needs bit-level handling.
         // The compiler checks trait-defined widths later in `batch_condition`.

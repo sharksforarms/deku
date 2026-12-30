@@ -627,7 +627,7 @@ fn emit_bit_run_write(
     input: &DekuData,
     fields: &Fields<&FieldData>,
     start: usize,
-    run: &super::BitRun,
+    run: &[super::BitRunField],
     object_prefix: &Option<TokenStream>,
     ident: &TokenStream,
 ) -> Result<TokenStream, syn::Error> {
@@ -752,15 +752,37 @@ fn emit_bit_run_write(
 
     // The field writes the run replaces, for when it turns out not to fit.
     let mut fallback = TokenStream::new();
-    for offset in 0..run.len() {
+    let suffix_forms_run = run[1..].len() >= 2 && run[1..].iter().any(|field| !field.whole_width());
+    if starts_with_assertion && suffix_forms_run {
+        // Keep the asserted field's write before any suffix failure, and let
+        // the suffix retain its own batch and width checks.
         fallback.extend(emit_field_write(
             input,
-            start + offset,
-            fields.fields[start + offset],
+            start,
+            fields.fields[start],
             object_prefix,
             ident,
             &mut false,
         )?);
+        fallback.extend(emit_bit_run_write(
+            input,
+            fields,
+            start + 1,
+            &run[1..],
+            object_prefix,
+            ident,
+        )?);
+    } else {
+        for offset in 0..run.len() {
+            fallback.extend(emit_field_write(
+                input,
+                start + offset,
+                fields.fields[start + offset],
+                object_prefix,
+                ident,
+                &mut false,
+            )?);
+        }
     }
     let batch = batch_condition(run, &crate_);
     let fits = if fits.is_empty() {

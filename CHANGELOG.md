@@ -21,7 +21,7 @@
   when their literal widths add up to whole bytes and the reader has
   no buffered input.
 - Big-endian `Msb0` bit runs now support literal `pad_bits_before` and
-  `pad_bits_after` values below eight bits on primitive fields. Larger
+  `pad_bits_after` values below eight bits. Larger
   values keep the field out of the run so the reader can still seek.
 - The `Msb0` integer reader uses a `u64` accumulator for reads of up to
   56 bits. `skip_bits` uses this path for skips shorter than a byte.
@@ -43,6 +43,17 @@
   writes copy with a load and a store
 - A `read_all` field of `Vec<u8>` is read in one call to `read_to_end` where
   no bits are left over, in place of one read per byte
+
+### Added
+
+- `DekuBitField` derives for a struct of bit fields, and for an enum whose
+  variants hold bit fields of the same width, so that these too join a run
+- A `bit_field` with a literal `pad_bits_before` or `pad_bits_after` joins a
+  run with its padding, alone or with other fields
+- An enum whose id is a literal `bits`, whose every id names a variant, and
+  whose variants hold only bit fields without assertions, reads its id and
+  the bits of its narrowest variant in one read, then the bits a wider
+  variant has left in a second
 
 ## [0.21.0](https://github.com/sharksforarms/deku/compare/deku-v0.20.3...deku-v0.21.0) - 2026-12-06
 

@@ -69,6 +69,20 @@ impl DekuReader<'_, ReadToEnd> for Vec<u8> {
     }
 }
 
+impl ReadAll<Vec<u8>> {
+    /// The inherent method takes precedence over the fallback trait method
+    /// only when the field's type actually resolves to the standard byte vec.
+    #[doc(hidden)]
+    #[inline]
+    pub fn read<R: Read + Seek>(
+        self,
+        reader: &mut Reader<R>,
+        _fallback: impl FnOnce(&mut Reader<R>) -> Result<Vec<u8>, DekuError>,
+    ) -> Result<Vec<u8>, DekuError> {
+        Vec::from_reader_with_ctx(reader, ReadToEnd)
+    }
+}
+
 /// Read `T`s into a vec until a given predicate returns true
 /// * `capacity` - an optional capacity to pre-allocate the vector with
 /// * `ctx` - The context required by `T`. It will be passed to every `T` when constructing.

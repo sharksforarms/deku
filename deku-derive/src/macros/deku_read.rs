@@ -1220,10 +1220,20 @@ fn emit_field_read(
                 )?
             }
         } else if f.read_all && f.map.is_none() && read_args.is_empty() && is_vec_u8(&f.ty) {
-            // Only a raw byte read can omit the element context. A map can
-            // also change the input type independently of the field type.
+            let ty = &f.ty;
+            // The inherent fast path is available only on the real Vec<u8>.
+            // A custom type with the same name retains its original context.
             quote! {
-                #type_as_deku_read::from_reader_with_ctx(__deku_reader, ::#crate_::ctx::ReadToEnd)?
+                {
+                    #[allow(unused_imports)]
+                    use ::#crate_::ctx::ReadAllFallback as _;
+                    ::#crate_::ctx::ReadAll::<#ty>::for_type().read(__deku_reader, |reader| {
+                        #type_as_deku_read::from_reader_with_ctx(
+                            reader,
+                            (::#crate_::ctx::Limit::end(), ()),
+                        )
+                    })?
+                }
             }
         } else if f.read_all {
             quote! {

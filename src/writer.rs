@@ -535,6 +535,13 @@ impl<W: Write + Seek> Writer<W> {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::InvalidInput && buf.len() > 1 => {
+                    // A write_all override can support buffers that write
+                    // rejects. Only retry the bytes still pending.
+                    self.inner.write_all(buf)?;
+                    self.bits_written += buf.len() * 8;
+                    return Ok(());
+                }
                 Err(e) => return Err(DekuError::Io(e.kind())),
             }
             result = self.inner.write(buf);

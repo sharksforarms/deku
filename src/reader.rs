@@ -725,6 +725,22 @@ impl<R: Read + Seek> Reader<R> {
                     buf = &mut buf[n..];
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::InvalidInput && buf.len() > 1 => {
+                    // Some streams accept only small buffers in read and
+                    // handle larger requests in their read_exact override.
+                    // The failed read transferred nothing, so only retry
+                    // the bytes that are still pending.
+                    return match self.inner.read_exact(buf) {
+                        Ok(()) => {
+                            self.bits_read += buf.len() * 8;
+                            Ok(())
+                        }
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                            Err(DekuError::Incomplete(NeedSize::new(bits)))
+                        }
+                        Err(e) => Err(DekuError::Io(e.kind())),
+                    };
+                }
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(DekuError::Io(e.kind())),
             }

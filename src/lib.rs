@@ -528,15 +528,23 @@ pub mod no_std_io {
 #[cfg(feature = "bits")]
 mod bits;
 
-/// Packed bit storage used by the `bits` feature.
-///
-/// This module exposes deku's smaller packed-bit API with selected bitvec-style
-/// names. `BitSlice` views always interpret bits in MSB-first order, and the
-/// convenience macros construct an owned `BitVec` when `alloc` is enabled.
-/// Applications migrating from the former upstream re-export may need to
-/// replace imports of types such as `BitField`, `BitView`, or `BitArray`.
+/// Internal packed-bit implementation for the `bits` feature.
 #[cfg(feature = "bits")]
-pub mod bitvec {
+#[allow(unused_imports)]
+pub(crate) mod bitvec {
+    #[cfg(feature = "alloc")]
+    pub use crate::bits::BitVec;
+    pub use crate::bits::{BitOrder, BitSlice, BitSliceMut, BitSource, BitValue, Lsb0, Msb0};
+    #[cfg(feature = "alloc")]
+    pub use crate::{bitarr, bits, bitvec};
+}
+
+/// Implementation details used by generated code and internal integration
+/// tests. This module is not a supported public bit API.
+#[doc(hidden)]
+#[cfg(feature = "bits")]
+#[allow(unused_imports)]
+pub mod __private {
     #[cfg(feature = "alloc")]
     pub use crate::bits::BitVec;
     pub use crate::bits::{BitOrder, BitSlice, BitSliceMut, BitSource, BitValue, Lsb0, Msb0};
@@ -750,40 +758,6 @@ pub trait DekuContainerWrite: DekuWriter<()> {
         writer.finalize()?;
 
         Ok(writer.bits_written / 8)
-    }
-
-    /// Write struct/enum to BitVec
-    ///
-    /// ```rust
-    /// # use deku::prelude::*;
-    /// # use deku::bitvec::Lsb0;
-    /// #[derive(PartialEq, Debug, DekuRead, DekuWrite)]
-    /// #[deku(endian = "little")]
-    /// pub struct TestOver {
-    ///     #[deku(bits = "4")]
-    ///     pub a: u8,
-    ///     #[deku(bits = "4")]
-    ///     pub b: u8,
-    ///     #[deku(bits = "1")]
-    ///     pub c: u8,
-    /// }
-    ///
-    /// let test_data: &[u8] = &[0xf1, 0x80];
-    /// let test = TestOver::from_bytes((test_data, 0)).unwrap().1;
-    /// let bits = test.to_bits().unwrap();
-    /// assert_eq!(deku::bitvec::bitvec![1, 1, 1, 1, 0, 0, 0, 1, 1], bits);
-    /// ```
-    #[inline(always)]
-    #[cfg(all(feature = "bits", feature = "alloc"))]
-    fn to_bits(&self) -> Result<bitvec::BitVec<u8, bitvec::Msb0>, DekuError> {
-        let mut out_buf = Vec::new();
-        let mut cursor = no_std_io::Cursor::new(&mut out_buf);
-        let mut __deku_writer = Writer::new(&mut cursor);
-        DekuWriter::to_writer(self, &mut __deku_writer, ())?;
-        let leftover = __deku_writer.leftover;
-        let mut bv = bitvec::BitVec::from_slice(&out_buf);
-        bv.extend_from_bitslice(&leftover.0.as_bitslice());
-        Ok(bv)
     }
 }
 
@@ -1081,10 +1055,11 @@ impl BoundedBitVec<[u8; 1], crate::bitvec::Msb0> {
     #[inline]
     fn from_msb0_byte(byte: u8, size: usize) -> Self {
         debug_assert!(size <= 8);
-        let mut result = Self::new();
-        result.bits.as_mut()[0] = byte;
-        result.size = size;
-        result
+        Self {
+            bits: [byte],
+            size,
+            _marker: PhantomData,
+        }
     }
 
     /// The leftover as `(high-aligned byte, bit count)`.

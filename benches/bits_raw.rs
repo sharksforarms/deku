@@ -1,5 +1,5 @@
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use deku::bitvec::{BitSlice, BitSliceMut, BitVec, Msb0};
+use deku::__private::{BitSlice, BitSliceMut, BitVec, Msb0};
 use deku::ctx::Order;
 use deku::prelude::Reader;
 use no_std_io::io::Cursor;
@@ -72,6 +72,40 @@ fn bench(c: &mut Criterion) {
         b.iter(|| {
             let source_bits = black_box(&source_bits);
             black_box(BitVec::<u8>::from_bits(source_bits))
+        })
+    });
+    c.bench_function("bits_vec_extend_aligned_128", |b| {
+        b.iter(|| {
+            let mut bits = BitVec::<u8>::new();
+            bits.extend_from_bitslice(black_box(&source.subslice(0, 128)));
+            black_box(bits)
+        })
+    });
+    c.bench_function("bits_vec_push_aligned_baseline_128", |b| {
+        b.iter(|| {
+            let source = black_box(source.subslice(0, 128));
+            let mut bits = BitVec::<u8>::new();
+            for bit in source.iter() {
+                bits.push(bit);
+            }
+            black_box(bits)
+        })
+    });
+    c.bench_function("bits_vec_extend_unaligned_128", |b| {
+        b.iter(|| {
+            let mut bits = BitVec::<u8>::new();
+            bits.extend_from_bitslice(black_box(&source.subslice(3, 131)));
+            black_box(bits)
+        })
+    });
+    c.bench_function("bits_vec_push_unaligned_baseline_128", |b| {
+        b.iter(|| {
+            let source = black_box(source.subslice(3, 131));
+            let mut bits = BitVec::<u8>::new();
+            for bit in source.iter() {
+                bits.push(bit);
+            }
+            black_box(bits)
         })
     });
     c.bench_function("bits_reader_read_bits_128", |b| {

@@ -198,7 +198,7 @@ impl<T: DekuWriter<Ctx>, Ctx: Copy> DekuWriter<Ctx> for Vec<T> {
     /// # use deku::{ctx::Endian, DekuWriter};
     /// # use deku::writer::Writer;
     /// # #[cfg(feature = "bits")]
-    /// # use deku::bitvec::{Msb0, bitvec};
+    /// # use deku::__private::{Msb0, bitvec};
     /// # #[cfg(feature = "std")]
     /// # use std::io::Cursor;
     ///

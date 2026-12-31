@@ -311,8 +311,8 @@ fn test_lsb_le_misaligned_3() {
         #[deku(bits = 24)]
         value: u32,
     }
-    let bits = deku::bitvec::bits![
-        u8, deku::bitvec::Lsb0;
+    let bits = deku::__private::bits![
+        u8, deku::__private::Lsb0;
         1, // Optional
 
         // Value - 24 bits

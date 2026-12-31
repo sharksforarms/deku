@@ -115,20 +115,28 @@ impl<W: Write + Seek> Writer<W> {
     /// instead of one call per byte, and the leftover is a byte and a length
     /// rather than a `BoundedBitVec` rebuilt bit by bit.
     ///
-    /// # Panics
-    /// Panics if `amt` is outside `1..=64` or a partial `Lsb0` byte is pending.
+    /// # Errors
+    /// Returns [`DekuError::InvalidParam`] if `amt` is outside `1..=64` or a
+    /// partial `Lsb0` byte is pending.
     #[inline]
     #[cfg(feature = "bits")]
     pub fn write_bits_uint_msb0(&mut self, value: u64, amt: usize) -> Result<(), DekuError> {
-        assert!((1..=64).contains(&amt), "amt must be in 1..=64");
+        if !(1..=64).contains(&amt) {
+            return Err(crate::deku_error!(
+                DekuError::InvalidParam,
+                "bit width must be in 1..=64"
+            ));
+        }
 
         // A partial `Lsb0` byte cannot be spliced onto here: callers must check
         // `can_write_bits_uint_msb0` and use `write_bits_uint_fields` instead. An
         // empty leftover is already `Msb0`, so there is no flag to reset.
-        assert!(
-            self.can_write_bits_uint_msb0(),
-            "pending Lsb0 bits cannot use the Msb0 integer path"
-        );
+        if !self.can_write_bits_uint_msb0() {
+            return Err(crate::deku_error!(
+                DekuError::InvalidParam,
+                "pending Lsb0 bits cannot use the Msb0 integer path"
+            ));
+        }
 
         if self.leftover.0.is_empty() && amt.is_multiple_of(8) {
             let bytes = value.to_be_bytes();
@@ -140,6 +148,22 @@ impl<W: Write + Seek> Writer<W> {
         }
 
         let (lead, lead_len) = self.leftover.0.as_msb0_byte();
+        if amt <= 8 - lead_len {
+            let have = lead_len + amt;
+            let mask = ((1u16 << amt) - 1) as u8;
+            let appended = (value as u8) & mask;
+            let packed = (if lead_len == 0 { 0 } else { lead }) | (appended << (8 - have));
+            if have == 8 {
+                self.inner.write_all(&[packed])?;
+                self.bits_written += 8;
+                self.leftover.0.clear();
+            } else {
+                self.leftover.0 = BoundedBitVec::from_msb0_byte(packed, have);
+            }
+            self.leftover.1 = Order::Msb0;
+            return Ok(());
+        }
+
         // Leftover bits first, then the value's low `amt` bits: at most 7 + 64.
         let mut acc: u128 = if lead_len == 0 {
             0
@@ -194,15 +218,27 @@ impl<W: Write + Seek> Writer<W> {
         value: u64,
         widths: &[usize],
     ) -> Result<(), DekuError> {
-        let total = widths
+        let Some(total) = widths
             .iter()
             .try_fold(0usize, |total, &width| total.checked_add(width))
-            .expect("bit field width sum overflows usize");
-        assert!((1..=64).contains(&total), "total width must be in 1..=64");
-        assert!(
-            widths.iter().all(|&width| (1..=64).contains(&width)),
-            "each bit field width must be in 1..=64"
-        );
+        else {
+            return Err(crate::deku_error!(
+                DekuError::InvalidParam,
+                "bit field width sum overflows usize"
+            ));
+        };
+        if !(1..=64).contains(&total) {
+            return Err(crate::deku_error!(
+                DekuError::InvalidParam,
+                "total bit width must be in 1..=64"
+            ));
+        }
+        if !widths.iter().all(|&width| (1..=64).contains(&width)) {
+            return Err(crate::deku_error!(
+                DekuError::InvalidParam,
+                "each bit field width must be in 1..=64"
+            ));
+        }
 
         let mut consumed = 0usize;
         for &amt in widths {
@@ -685,27 +721,33 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "amt must be in 1..=64")]
     fn write_bits_uint_rejects_invalid_width() {
         let mut writer = Writer::new(Cursor::new(vec![]));
-        let _ = writer.write_bits_uint_msb0(0, 0);
+        assert!(matches!(
+            writer.write_bits_uint_msb0(0, 0),
+            Err(DekuError::InvalidParam(_))
+        ));
     }
 
     #[test]
-    #[should_panic(expected = "pending Lsb0 bits cannot use the Msb0 integer path")]
     fn write_bits_uint_rejects_incompatible_leftover_order() {
         let mut writer = Writer::new(Cursor::new(vec![]));
         writer
             .write_bits_order(&bitvec![u8, Msb0; 1], Order::Lsb0)
             .unwrap();
-        let _ = writer.write_bits_uint_msb0(0, 1);
+        assert!(matches!(
+            writer.write_bits_uint_msb0(0, 1),
+            Err(DekuError::InvalidParam(_))
+        ));
     }
 
     #[test]
-    #[should_panic(expected = "each bit field width must be in 1..=64")]
     fn write_bits_uint_fields_rejects_zero_width() {
         let mut writer = Writer::new(Cursor::new(vec![]));
-        let _ = writer.write_bits_uint_fields(0, &[1, 0]);
+        assert!(matches!(
+            writer.write_bits_uint_fields(0, &[1, 0]),
+            Err(DekuError::InvalidParam(_))
+        ));
     }
 
     #[test]

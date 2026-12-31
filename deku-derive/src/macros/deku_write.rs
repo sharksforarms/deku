@@ -97,20 +97,6 @@ fn emit_struct(input: &DekuData) -> Result<TokenStream, syn::Error> {
 
     // Implement `DekuContainerWrite` for types that don't need a context
     if input.ctx.is_none() || (input.ctx.is_some() && input.ctx_default.is_some()) {
-        #[cfg(all(feature = "alloc", feature = "bits"))]
-        tokens.extend(quote! {
-            #[automatically_derived]
-             impl #imp core::convert::TryFrom<#ident> for ::#crate_::bitvec::BitVec<u8, ::#crate_::bitvec::Msb0> #wher {
-                type Error = ::#crate_::DekuError;
-
-                #[inline]
-                fn try_from(input: #ident) -> core::result::Result<Self, Self::Error> {
-                    use ::#crate_::DekuContainerWrite as _;
-                    input.to_bits()
-                }
-            }
-        });
-
         #[cfg(feature = "alloc")]
         tokens.extend(quote! {
             const _: () = {
@@ -353,20 +339,6 @@ fn emit_enum(input: &DekuData) -> Result<TokenStream, syn::Error> {
 
     // Implement `DekuContainerWrite` for types that don't need a context
     if input.ctx.is_none() || (input.ctx.is_some() && input.ctx_default.is_some()) {
-        #[cfg(all(feature = "alloc", feature = "bits"))]
-        tokens.extend(quote! {
-            #[automatically_derived]
-             impl #imp core::convert::TryFrom<#ident> for ::#crate_::bitvec::BitVec<u8, ::#crate_::bitvec::Msb0> #wher {
-                type Error = ::#crate_::DekuError;
-
-                #[inline]
-                fn try_from(input: #ident) -> core::result::Result<Self, Self::Error> {
-                    use ::#crate_::DekuContainerWrite as _;
-                    input.to_bits()
-                }
-            }
-        });
-
         #[cfg(feature = "alloc")]
         tokens.extend(quote! {
             const _: () = {

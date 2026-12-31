@@ -593,9 +593,17 @@ impl<T, O> BitVec<T, O> {
     /// Append all bits in `source`.
     #[inline]
     pub fn extend_from_bitslice<U, P>(&mut self, source: &BitSlice<'_, U, P>) {
-        for bit in source.iter() {
-            self.push(bit);
+        if source.is_empty() {
+            return;
         }
+
+        let start = self.len;
+        let next_len = start
+            .checked_add(source.len())
+            .expect("bit length overflow");
+        self.bytes.resize(next_len.div_ceil(8), 0);
+        self.len = next_len;
+        self.as_mut_bitslice().copy_from_bitslice_at(start, source);
     }
 
     /// Return a packed byte representation, padding the last byte with zeroes.
@@ -912,10 +920,10 @@ macro_rules! __deku_bit {
 #[macro_export]
 macro_rules! bitvec {
     ($store:ty, $order:ty; $($bit:tt),* $(,)?) => {
-        $crate::bitvec::BitVec::<$store, $order>::from_bits(&[$($crate::__deku_bit!($bit)),*])
+        $crate::__private::BitVec::<$store, $order>::from_bits(&[$($crate::__deku_bit!($bit)),*])
     };
     ($($bit:tt),* $(,)?) => {
-        $crate::bitvec::BitVec::<u8, $crate::bitvec::Msb0>::from_bits(
+        $crate::__private::BitVec::<u8, $crate::__private::Msb0>::from_bits(
             &[$($crate::__deku_bit!($bit)),*]
         )
     };
@@ -926,7 +934,7 @@ macro_rules! bitvec {
 #[macro_export]
 macro_rules! bitarr {
     ($store:ty, $order:ty; $bit:tt; $len:expr $(,)?) => {
-        $crate::bitvec::BitVec::<$store, $order>::repeat($crate::__deku_bit!($bit), $len)
+        $crate::__private::BitVec::<$store, $order>::repeat($crate::__deku_bit!($bit), $len)
     };
 }
 
@@ -935,10 +943,10 @@ macro_rules! bitarr {
 #[macro_export]
 macro_rules! bits {
     ($store:ty, $order:ty; $($bit:tt),* $(,)?) => {
-        $crate::bitvec::BitVec::<$store, $order>::from_bits(&[$($crate::__deku_bit!($bit)),*])
+        $crate::__private::BitVec::<$store, $order>::from_bits(&[$($crate::__deku_bit!($bit)),*])
     };
     ($($bit:tt),* $(,)?) => {
-        $crate::bitvec::BitVec::<u8, $crate::bitvec::Msb0>::from_bits(
+        $crate::__private::BitVec::<u8, $crate::__private::Msb0>::from_bits(
             &[$($crate::__deku_bit!($bit)),*]
         )
     };

@@ -208,7 +208,7 @@ impl<K: DekuWriter<Ctx>, V: DekuWriter<Ctx>, S, Ctx: Copy> DekuWriter<Ctx> for H
     /// # use deku::{ctx::Endian, DekuWriter};
     /// # use deku::writer::Writer;
     /// # #[cfg(feature = "bits")]
-    /// # use deku::bitvec::{Msb0, bitvec};
+    /// # use deku::__private::{Msb0, bitvec};
     /// # #[cfg(feature = "std")]
     /// # use std::collections::HashMap;
     /// # #[cfg(feature = "std")]

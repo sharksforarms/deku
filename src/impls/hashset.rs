@@ -189,7 +189,7 @@ impl<T: DekuWriter<Ctx>, S, Ctx: Copy> DekuWriter<Ctx> for HashSet<T, S> {
     /// # use deku::{ctx::Endian, DekuWriter};
     /// # use deku::writer::Writer;
     /// # #[cfg(feature = "bits")]
-    /// # use deku::bitvec::{Msb0, bitvec};
+    /// # use deku::__private::{Msb0, bitvec};
     /// # use std::collections::HashSet;
     /// # use std::io::Cursor;
     /// let mut out_buf = vec![];

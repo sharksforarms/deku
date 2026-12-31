@@ -118,7 +118,7 @@ impl<W: Write + Seek> Writer<W> {
     /// # Errors
     /// Returns [`DekuError::InvalidParam`] if `amt` is outside `1..=64` or a
     /// partial `Lsb0` byte is pending.
-    #[inline]
+    #[inline(always)]
     #[cfg(feature = "bits")]
     pub fn write_bits_uint_msb0(&mut self, value: u64, amt: usize) -> Result<(), DekuError> {
         if !(1..=64).contains(&amt) {

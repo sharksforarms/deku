@@ -161,7 +161,7 @@ macro_rules! narrow_read {
 const NARROW_BITS: usize = 56;
 
 impl<R: Read + Seek> Reader<R> {
-    #[inline]
+    #[inline(always)]
     fn read_exact_or_incomplete(
         &mut self,
         buf: &mut [u8],

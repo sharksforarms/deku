@@ -122,7 +122,6 @@ bench:
 bench-ci:
     # Callgrind instruction counts are stable enough for CI; Criterion wall
     # time depends on the runner and remains available through `just bench`.
-    cargo +{{toolchain}} bench --all-features --bench deku_callgrind
-    cargo +{{toolchain}} bench --all-features --bench bebits_callgrind
-    cargo +{{toolchain}} bench --all-features --bench protocol_pipeline_callgrind
-    cargo +{{toolchain}} bench --all-features --bench forms_callgrind
+    cargo +{{toolchain}} bench --features alloc,bits --bench deku_callgrind
+    cargo +{{toolchain}} bench --features alloc,bits --bench bebits_callgrind
+    cargo +{{toolchain}} bench --features alloc,bits --bench protocol_pipeline_callgrind

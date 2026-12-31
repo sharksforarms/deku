@@ -1823,7 +1823,7 @@ Example:
 ```rust
 use core::convert::{TryInto, TryFrom};
 # #[cfg(all(feature = "alloc", feature = "bits"))]
-use deku::bitvec::{BitSlice, BitVec, Msb0};
+use deku::__private::{BitSlice, BitVec, Msb0};
 use deku::prelude::*;
 
 # #[cfg(feature = "std")]

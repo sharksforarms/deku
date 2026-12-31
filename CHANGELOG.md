@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Replace the upstream `bitvec` re-export with a smaller packed-bit API under
+  `deku::bitvec`. This API does not provide all upstream `bitvec` types and
+  methods. Add `bitvec` as a direct dependency to keep using its full API.
+  For owned `Msb0` data, preserve the logical bit length when converting:
+
+  ```rust
+  use bitvec::{order::Msb0, vec::BitVec};
+  use deku::bitvec::{BitVec as DekuBitVec, Msb0 as DekuMsb0};
+
+  let bits = DekuBitVec::<u8, DekuMsb0>::from_bits(&[true, false, true]);
+  let len = bits.len();
+  let mut bits = BitVec::<u8, Msb0>::from_vec(bits.into_vec());
+  bits.truncate(len);
+  ```
+
+  A `deku::bitvec::BitSlice` can be copied into an upstream vector through its
+  iterator:
+
+  ```rust
+  use bitvec::{order::Msb0, vec::BitVec};
+  use deku::bitvec::{BitSlice, Msb0 as DekuMsb0};
+
+  let bytes = [0b1010_0000];
+  let bits = BitSlice::<u8, DekuMsb0>::from_slice(&bytes).subslice(0, 4);
+  let upstream: BitVec<u8, Msb0> = bits.iter().collect();
+  ```
+
 ### Fixed
 
 - Allow `assert` and `assert_eq` on a `temp` field with a `temp_value`, and
